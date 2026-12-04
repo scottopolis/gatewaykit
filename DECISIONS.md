@@ -43,8 +43,10 @@ cmd/gateway         main: load config, start server, graceful shutdown
 cmd/mockupstream    mock upstream services: echo, slow, flaky, SSE, healthz
 cmd/dashboard       dev dashboard: live test status and feature completion
 internal/config     parse YAML, validate, apply global defaults, parse durations
-internal/gateway    /health, route matching, 404/405, builds each route's chain
+internal/gateway    /health, route matching, 404/405, access log, builds each route's chain
+internal/auth       api_key middleware
 internal/proxy      forwarding to upstreams (and later: balancing, retry, breaker)
+internal/respond    the one JSON error format
 internal/testutil   scriptable fake upstream used by the tests
 ```
 
@@ -69,6 +71,39 @@ Principles:
   timeout is 504.
 - **No global state.** `gateway.New(cfg)` returns an `http.Handler`, so tests can
   build any number of gateways from any config in one process.
+- **Two layers, one seam.** Policies that run once per client request (auth,
+  rate limit, transforms) are outer middleware. Policies that run once per
+  upstream *attempt* (retry, circuit breaker, target selection) live in a loop
+  inside `proxy`, before any response byte is sent to the client. Making retry
+  an outer middleware would force buffering every response to inspect its
+  status, which breaks SSE and wastes memory. With the loop inside the proxy,
+  retries never re-run auth or re-charge rate limits, each retry can pick the
+  next target, every attempt feeds the breaker, and the winning response still
+  streams straight through.
+- **Never silently ignore config.** The config package parses the whole schema
+  so any valid file loads. A block the gateway does not act on yet logs
+  `feature configured but not implemented` at startup. A *security* block
+  (auth) that is not implemented stops startup instead: fail closed.
+- **One access-log line per request** (JSON: method, path, route, client IP,
+  status, outcome, duration) plus an `X-Request-ID` sent to both client and
+  upstream. Header values are never logged, so keys cannot leak into logs.
+- **Once the response has started, errors abort the connection.** A panic or a
+  broken upstream body after headers are sent drops the connection rather than
+  appending error JSON or ending early, so a client never mistakes a partial
+  response for a complete one.
+
+### Adding a feature in an afternoon
+
+Example: CORS.
+
+1. Add the struct and its validation to `internal/config` (validation errors
+   are collected, so one `v.add(...)` per rule).
+2. Write `internal/cors` with a function returning
+   `func(http.Handler) http.Handler`.
+3. Append it in `gateway.buildPipeline` where it belongs in the order, and
+   remove it from `notImplemented`.
+4. Add an integration test using `testutil.Upstream`, which records exactly
+   what the upstream received.
 
 ## Prioritization
 
@@ -154,16 +189,58 @@ Test-driven: each feature lands with its tests in the same commit.
   client, malformed config fails at startup. Every break becomes a regression
   test.
 
+## Bugs our own checks caught
+
+- **Fuzzing found an auth-bypass precursor.** On its first run,
+  `FuzzRouting_NeverPanics` found that `//` passed the canonical-path check
+  (trimming the trailing slash turned it into `/`). Paths like `/api//internal`
+  could then be matched one way here and resolved another way upstream. Fixed
+  in the routing commit, before auth existed.
+- **The independent review found real issues** (see below): a truncated
+  upstream body looked complete to the client, `%252e%252e` survived our single
+  decode, a second YAML document was silently ignored, `//` as a route path
+  became a catch-all, and two tests would have passed with a wrong
+  implementation. All were fixed with tests.
+- **Mutation checks on auth.** After the auth tests passed, we broke the code on
+  purpose (stop stripping the key; accept any key). Both mutations failed the
+  suite, so the tests guard what they claim to.
+
 ## How we used AI tools
 
-Built with Amp (Claude). The workflow: read the brief together, ask the agent to
-explain gateway concepts, check the plan against Envoy's docs, agree on
-architecture and build order in conversation, then have the agent implement one
-slice at a time with tests first. A dev dashboard (`cmd/dashboard`) shows test
-status and feature completion so progress is checked against tests, not against
-the agent's claims.
+Built with Amp. The human made the product and priority calls; the agents wrote
+code and checked each other.
+
+- **Planning in conversation.** Read the brief together, had the agent explain
+  gateway concepts, checked the plan against Envoy's docs, and agreed on
+  architecture and build order before writing code.
+- **One main agent on the critical path** (Claude Opus) built the features in
+  order, each with tests in the same commit, because they all plug into the
+  same pipeline and splitting them would cause conflicts.
+- **Independent reviewers from other models at each milestone.** After the
+  foundation, a separate thread on a different model (Claude Fable) reviewed
+  `main` read-only as a skeptic. A different model is more likely to catch
+  mistakes the author's model shares. Later reviews run on GPT-6.2 Astra.
+- **Parallel fixes with file ownership.** The review's findings were split: a
+  parallel thread (GPT-6.2 Astra) fixed `internal/config`, `internal/proxy`, and
+  the dashboard, while the main thread built logging and auth in
+  `internal/gateway` and `internal/auth`. No file was owned by both, so the
+  parallel commit merged without conflicts; the main thread read its diff and
+  reran the whole suite before pushing.
+- **Tests as the source of truth.** A dev dashboard (`cmd/dashboard`) runs the
+  suite and maps test-name prefixes to features, so progress is checked against
+  tests, not the agent's claims. It is a dev aid and frozen; it is not part of
+  the gateway.
+- **Scope control.** Parallelism was used only to harden the core (reviews,
+  fixes, attack testing), not to add features outside the brief.
 
 ## Status
 
-See README.md for the feature checklist. Partially implemented features and
-what we would build next are listed here as the build progresses.
+Done, with tests: config loading and validation, `/health`, routing with
+404/405/400, hand-written proxying (timeouts, `strip_prefix`, SSE), access
+log, fail-closed startup, API key auth.
+
+In progress: rate limiting. Then load balancing, retry and circuit breaker
+(the per-attempt loop), header transforms.
+
+Not implemented yet (logged as a warning at startup when configured): see the
+list above. WebSockets are deferred (see Streaming).
