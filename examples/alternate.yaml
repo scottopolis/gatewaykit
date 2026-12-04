@@ -1,0 +1,31 @@
+# A second config with the same schema but different values, used by the tests
+# to make sure nothing depends on the example routes. Note what it leaves out:
+# no global_timeout (defaults to 30s) and no global_rate_limit (unlimited).
+
+gateway:
+  port: 9090
+
+routes:
+  - path: "/"
+    methods: ["get", "head"]
+    upstream:
+      url: "http://127.0.0.1:4000/base"
+
+  - path: "/v2/payments/"
+    methods: ["POST", "DELETE"]
+    strip_prefix: true
+    upstream:
+      targets:
+        - url: "http://127.0.0.1:4001"
+        - url: "http://127.0.0.1:4002"
+          weight: 2
+      balance: "round_robin"
+    auth:
+      type: "api_key"
+      header: "Authorization-Key"
+      keys: ["k1"]
+    rate_limit:
+      requests: 5
+      window: "1s"
+      strategy: "sliding_window"
+      per: "global"
