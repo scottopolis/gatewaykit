@@ -234,10 +234,10 @@ A third review asked what would block production. Status of each finding:
 | --- | --- |
 | Configured auth does nothing | Fixed: auth implemented; an unimplemented security feature stops startup. Tests assert zero upstream requests without a valid key, and the key never reaches the upstream. |
 | A public route can reach a protected backend resource | Mitigated: one decoding contract (decode once; reject `..`, `//`, encoded `/`, leftover `%`). New startup warning when a public route shares an upstream host with a protected one, since the gateway cannot know how the backend maps paths. |
-| A stalled upstream holds capacity forever | In progress: body-idle timeout (SSE exempt) and a per-route in-flight cap returning 503. |
+| A stalled upstream holds capacity forever | Fixed: body-idle timeout (SSE exempt) and a per-route in-flight cap returning 503; slots are released on completion, timeout, or disconnect. |
 | An incomplete response looks successful | Fixed: the connection is aborted once headers are sent. |
 | Forged client identity | Fixed for `Forwarded`/`X-Forwarded-For`. Trusted-proxy support is deferred (not in the schema). |
-| Retries can duplicate writes | Designed in: POST and PATCH are retried only when the request was never sent, never after a timeout or an error status, even though the example config lists POST on a retrying route. Tested with commit-then-disconnect. |
+| Retries can duplicate writes | Fixed: POST and PATCH are retried only when the request was never sent, never after a timeout or an error status, even though the example config lists POST on a retrying route. Tested with commit-then-disconnect. |
 
 ## Production deployment
 
@@ -302,10 +302,24 @@ code and checked each other.
 
 Done, with tests: config loading and validation, `/health`, routing with
 404/405/400, hand-written proxying (timeouts, `strip_prefix`, SSE), access
-log, fail-closed startup, API key auth, rate limiting, header transforms.
+log, fail-closed startup, API key auth, rate limiting, header transforms,
+load balancing, retry, circuit breaker, stall protection.
 
-In progress: load balancing, retry and circuit breaker
-(the per-attempt loop).
+Not built: body transforms, active health checks.
 
 Not implemented yet (logged as a warning at startup when configured): see the
 list above. WebSockets are deferred (see Streaming).
+
+## What we'd build next
+
+1. **Active health checks**: one goroutine per multi-target route, stopped by a
+   `Gateway.Close()`; the balancer skips targets marked unhealthy after
+   `unhealthy_threshold` failures and restores them on the next success.
+2. **Body transforms**: buffer only JSON request/response bodies, capped (413
+   / 502 when over), never `text/event-stream`; strip `Accept-Encoding` on
+   routes with a response body transform and recompute `Content-Length`.
+3. **Trusted proxies**: accept `X-Forwarded-For` only from configured peers, so
+   per-IP rate limits work behind a load balancer.
+4. **Metrics** (request counts, latency, breaker state) next to the access log,
+   and config hot-reload by building a new `Gateway` and swapping it atomically.
+5. **WebSockets**: pass `Upgrade` through, hijack, and copy both ways.

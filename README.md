@@ -73,9 +73,10 @@ test names to features. It is a development aid, not part of the gateway.
 - [x] Upstream timeout (`global_timeout`, `upstream.timeout`): 504; unreachable: 502
 - [x] Auth: `api_key` (401 missing, 403 wrong, key stripped before forwarding)
 - [x] Rate limiting: `fixed_window`, `sliding_window`, `per: ip | global`, 429 + `Retry-After`
-- [ ] Load balancing: `round_robin`, `weighted_round_robin` (in progress)
-- [ ] Retry with fixed / exponential backoff (in progress)
-- [ ] Circuit breaker, 503 with `retry_after` (in progress)
+- [x] Load balancing: `round_robin`, `weighted_round_robin` (smooth: 3:1 gives A,A,B,A)
+- [x] Retry with fixed / exponential backoff (POST/PATCH only when the request was never sent)
+- [x] Circuit breaker, 503 with `retry_after`, half-open trial after cooldown
+- [x] Stall protection: body-idle timeout (SSE exempt) and a per-route in-flight cap (503)
 - [x] Header transforms (request / response), with `$request_time`, `$response_time`, `$route_path`
 - [ ] Body transforms (mapping, envelope)
 - [ ] Active health checks
@@ -95,7 +96,7 @@ internal/gateway    /health, routing, access log, per-route pipeline
 internal/auth       api_key middleware
 internal/ratelimit  rate limiting middleware
 internal/transform  header transforms
-internal/proxy      forwarding to upstreams
+internal/proxy      forwarding, load balancing, retry, circuit breaker
 internal/respond    the JSON error format
 internal/testutil   scriptable fake upstream for tests
 ```
