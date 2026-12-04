@@ -38,6 +38,13 @@ In another, start the gateway on :8080:
 make run            # or: ./bin/gateway gateway.yaml
 ```
 
+Add `-admin 127.0.0.1:8081` to serve a live admin page on that address: the
+routes the active config loaded, each one's pipeline, circuit breaker state and
+in-flight count, per-route and per-target counters, and the last 50 requests.
+Its buttons send demo bursts through the gateway so you can watch a rate limit,
+a retry, and the breaker trip and recover. It is off unless the flag is given,
+and it listens on its own address, so it never collides with a route.
+
 The config path can be given three ways: `-config gateway.yaml`, a positional
 `gateway.yaml`, or `GATEWAY_CONFIG=gateway.yaml`. An invalid config stops
 startup with every problem listed. Configured features that are not
@@ -129,6 +136,7 @@ test names to features. It is a development aid, not part of the gateway.
 - [x] Circuit breaker: 503 with `retry_after`, one trial request after the cooldown
 - [x] Stall protection: body-idle timeout (SSE exempt), upload deadline, per-route in-flight cap
 - [x] Header transforms (request and response), with `$request_time`, `$response_time`, `$route_path`
+- [x] Live admin page (`-admin`): routes, breaker state, counters, recent requests
 - [ ] Body transforms (`mapping`, `envelope`): parsed, logged as not implemented
 - [ ] Active health checks (`health_check`): parsed, logged as not implemented
 
@@ -148,6 +156,8 @@ internal/auth       api_key middleware
 internal/ratelimit  rate limiting middleware
 internal/transform  header transforms
 internal/proxy      forwarding, load balancing, retry, circuit breaker
+internal/metrics    live counters and the recent-request ring
+internal/admin      the live admin page (-admin)
 internal/respond    the JSON error format
 internal/testutil   scriptable fake upstream for tests
 ```

@@ -9,7 +9,7 @@ demo, and the feature checklist are in [README.md](README.md).
   proxying with streaming, `strip_prefix`, timeouts, API key auth, rate
   limiting (fixed and sliding windows), header transforms, load balancing,
   retry with backoff, circuit breaker, and protection against stalled
-  upstreams and clients.
+  upstreams and clients, plus an optional live admin page.
 - **Not built:** body transforms and active health checks. Both are parsed
   and logged as "configured but not implemented" at startup, never silently
   ignored.
@@ -97,6 +97,28 @@ One request flows through:
   caught it.
 - **Fuzzing found a real bug early:** `//` slipped past the path check.
 
+## The admin page (`-admin`)
+
+`gateway -admin 127.0.0.1:8081 gateway.yaml` serves a live view of the running
+gateway: every route the active config loaded with the pipeline actually built
+for it, each route's circuit breaker state and in-flight count, per-route and
+per-target counters (2xx/4xx/429/5xx/retried), and the last 50 requests.
+
+We added it because the config alone does not tell you whether a policy is
+*working*. The page makes rate limiting, retries, load balancing, and the
+breaker tripping and recovering visible as they happen, which is how you debug
+a gateway in production and the fastest way to show the features in a demo. Its
+buttons send small bursts of real traffic through the gateway, sized from the
+active config, so it works with any config of the same schema.
+
+Design: one `Record` call per request, in the same place as the access log
+([internal/metrics](internal/metrics/metrics.go)). Memory is fixed: one counter
+set per configured route and target, and a 50-entry ring for recent requests, so
+an unknown route or a flood of distinct paths cannot grow it. No header values
+are stored, so an API key cannot reach the page. It listens on its own address,
+off unless the flag is given, so it can never collide with a route in the
+operator's config and can be bound where the public cannot reach it.
+
 ## How we used AI tools
 
 Built with Amp. The human made the priority and scope calls; agents wrote the
@@ -159,8 +181,8 @@ code and checked each other.
 
 **More gateway features**
 
-- **Observability:** Prometheus metrics (latency, status codes, breaker state)
-  and OpenTelemetry tracing, alongside the access log.
+- **Observability:** export the admin page's metrics as Prometheus, and add
+  OpenTelemetry tracing alongside the access log.
 - **Hot reload:** apply a new config without dropping connections.
 - **More auth:** JWT/OAuth validation, mTLS to upstreams, per-consumer keys.
 - **Per-consumer quotas,** and shared rate limits across gateway instances
