@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scottopolis/gatewaykit/internal/auth"
 	"github.com/scottopolis/gatewaykit/internal/config"
 	"github.com/scottopolis/gatewaykit/internal/proxy"
 	"github.com/scottopolis/gatewaykit/internal/respond"
@@ -99,7 +100,6 @@ func notImplemented(rc config.Route) []string {
 			out = append(out, name)
 		}
 	}
-	add(rc.Auth != nil, "auth")
 	add(rc.RateLimit != nil, "rate_limit")
 	add(len(rc.Upstream.Targets) > 1, "load_balancing")
 	add(rc.Retry != nil, "retry")
@@ -114,7 +114,11 @@ func notImplemented(rc config.Route) []string {
 // listed first run first on the request (and last on the response).
 func buildPipeline(rc config.Route, terminal http.Handler) (http.Handler, error) {
 	var stages []Middleware
-	// Feature stages are appended here as they are implemented.
+	// Auth runs first, so unauthenticated requests are rejected before they
+	// cost anything, including a real client's rate-limit quota.
+	if rc.Auth != nil {
+		stages = append(stages, auth.APIKey(*rc.Auth))
+	}
 
 	h := terminal
 	for i := len(stages) - 1; i >= 0; i-- {
