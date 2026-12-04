@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -23,6 +24,8 @@ type Proxy struct {
 	routePath   string
 	stripPrefix bool
 	balancer    *balancer
+	retry       *config.Retry
+	wait        func(context.Context, time.Duration) bool
 	timeout     time.Duration
 	transport   http.RoundTripper
 	log         *slog.Logger
@@ -35,6 +38,8 @@ func New(route config.Route, transport http.RoundTripper, log *slog.Logger) *Pro
 		routePath:   route.Path,
 		stripPrefix: route.StripPrefix,
 		balancer:    newBalancer(route.Upstream),
+		retry:       route.Retry,
+		wait:        waitForRetry,
 		timeout:     route.Upstream.Timeout.Duration,
 		transport:   transport,
 		log:         log,
@@ -52,39 +57,78 @@ func NewTransport() *http.Transport {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// The timeout covers the wait for response headers, not the whole body,
-	// so long-lived streams (SSE) are not cut off. Cancelling ctx aborts the
-	// upstream request; once headers arrive the timer is stopped.
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	timer := time.AfterFunc(p.timeout, cancel)
-
-	target := p.balancer.pick()
-	resp, err := p.transport.RoundTrip(p.outboundRequest(ctx, r, target))
-	timedOut := !timer.Stop()
-	var netErr net.Error
-
-	switch {
-	case r.Context().Err() != nil:
-		// The client went away; there is nobody to answer.
-		if resp != nil {
-			resp.Body.Close()
+	attempts := 1
+	var delay time.Duration
+	var replay []byte
+	if p.retry != nil {
+		attempts = p.retry.Attempts
+		delay = p.retry.InitialDelay.Duration
+	}
+	for attempt := 0; attempt < attempts && r.Context().Err() == nil; attempt++ {
+		if attempt == 0 && p.retry != nil && r.ContentLength != 0 {
+			var err error
+			replay, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+			if err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					respond.Error(w, 413, "payload_too_large", "retryable request body exceeds 10 MiB")
+				} else {
+					respond.Error(w, 400, "bad_request", "could not read request body")
+				}
+				return
+			}
 		}
-		return
-	case timedOut || (errors.As(err, &netErr) && netErr.Timeout()):
-		if resp != nil {
-			resp.Body.Close()
+		target := p.balancer.pick()
+		ctx, cancel := context.WithCancel(r.Context())
+		out := p.outboundRequest(ctx, r, target)
+		if replay != nil {
+			out.Body = io.NopCloser(bytes.NewReader(replay))
 		}
-		respond.Error(w, http.StatusGatewayTimeout, "upstream_timeout",
-			"timed out waiting for upstream response headers")
-		return
-	case err != nil:
-		p.log.Warn("upstream unreachable", "route", p.routePath, "target", target.Host, "err", err)
-		respond.Error(w, http.StatusBadGateway, "bad_gateway", "upstream is unreachable")
+		timer := time.AfterFunc(p.timeout, cancel)
+		resp, err := p.transport.RoundTrip(out)
+		if !timer.Stop() {
+			err = context.DeadlineExceeded
+		}
+		if r.Context().Err() != nil {
+			cancel()
+			if resp != nil {
+				resp.Body.Close()
+			}
+			return
+		}
+		if attempt+1 < attempts && shouldRetry(r.Method, p.retry.On, resp, err) {
+			cancel()
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !p.wait(r.Context(), delay) {
+				return
+			}
+			if p.retry.Backoff == "exponential" {
+				delay += min(delay, time.Duration(1<<63-1)-delay)
+			}
+			continue
+		}
+		defer cancel()
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				respond.Error(w, 504, "upstream_timeout", "timed out waiting for upstream response headers")
+			} else {
+				p.log.Warn("upstream unreachable", "route", p.routePath, "target", target.Host, "err", err)
+				respond.Error(w, 502, "bad_gateway", "upstream is unreachable")
+			}
+			return
+		}
+		p.writeResponse(w, r, resp)
 		return
 	}
-	defer resp.Body.Close()
+}
 
+func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_ = http.NewResponseController(w).Flush()

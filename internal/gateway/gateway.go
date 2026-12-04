@@ -103,7 +103,6 @@ func notImplemented(rc config.Route) []string {
 			out = append(out, name)
 		}
 	}
-	add(rc.Retry != nil, "retry")
 	add(rc.CircuitBreaker != nil, "circuit_breaker")
 	add(rc.HealthCheck != nil, "health_check")
 	add(rc.RequestTransform != nil && rc.RequestTransform.Body != nil, "request_transform.body")

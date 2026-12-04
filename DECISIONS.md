@@ -142,9 +142,11 @@ The brief says ambiguities are intentional. Our calls:
   `X-Forwarded-For`, which clients can forge.
 - **Timeouts cover the wait for response headers**, not the whole body.
   A total-time limit would cut every long-lived stream (SSE).
-- **Retries on POST/PUT.** The example config retries `/api/orders`, which
-  allows POST. We honor the config (it is an explicit operator choice), buffer the
-  body so it can be resent, and flag the duplicate-write risk here.
+- **Retries** count total attempts, picking another target after a fixed or
+  doubling delay. Only retry-enabled routes buffer request bodies (10 MiB max).
+  GET, HEAD, PUT, DELETE and OPTIONS can replay on configured statuses, timeout
+  or connection failure. POST and PATCH replay only on a non-timeout dial error:
+  a dropped connection after a write does not prove the upstream rolled it back.
 - **Circuit breaker failures** are 5xx responses, timeouts, and connection
   errors. After the cooldown, one trial request is let through (half-open).
 - **Body transforms** apply only to JSON bodies; anything else passes through
