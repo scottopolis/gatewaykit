@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GatewayKit dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #2a2f3a; --text: #e6e8ee; --muted: #8b93a7;
+    --pass: #2fbf71; --fail: #ef5350; --todo: #4a5163; --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 12px; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px 24px; max-width: 1400px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+  button { background: var(--accent); color: #0b1220; border: 0; border-radius: 6px; padding: 7px 14px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .muted { color: var(--muted); }
+  .stats { display: flex; gap: 12px; }
+  .stat { flex: 1; background: #11141a; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .stat b { display: block; font-size: 26px; }
+  .bar { height: 10px; border-radius: 5px; background: var(--todo); overflow: hidden; display: flex; margin-top: 12px; }
+  .bar span { display: block; height: 100%; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+  .pill { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px; font-weight: 600; white-space: nowrap; }
+  .pill.passing, .pill.pass { background: rgba(47,191,113,.15); color: var(--pass); }
+  .pill.failing, .pill.fail { background: rgba(239,83,80,.15); color: var(--fail); }
+  .pill.not_started, .pill.skip { background: rgba(139,147,167,.12); color: var(--muted); }
+  .pipeline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .node { border: 1px solid var(--line); border-left: 4px solid var(--todo); border-radius: 8px; padding: 8px 10px; background: #11141a; min-width: 108px; }
+  .node.passing { border-left-color: var(--pass); }
+  .node.failing { border-left-color: var(--fail); }
+  .node b { display: block; font-size: 13px; }
+  .node small { color: var(--muted); font-size: 11px; }
+  .arrow { color: var(--muted); }
+  .group { font-size: 11px; color: var(--muted); padding: 2px 6px; border: 1px dashed var(--line); border-radius: 8px; display: flex; gap: 6px; align-items: center; }
+  .tests { max-height: 520px; overflow: auto; }
+  pre { white-space: pre-wrap; background: #0b0d11; padding: 8px; border-radius: 6px; font-size: 12px; color: #ffb4b2; margin: 6px 0 0; }
+  .legend { display: flex; gap: 14px; margin-top: 12px; font-size: 12px; color: var(--muted); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  ul.commits { list-style: none; padding: 0; margin: 0; font: 12px ui-monospace, Menlo, monospace; }
+  ul.commits li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>GatewayKit</h1>
+  <span id="when" class="muted">loading…</span>
+  <span style="flex:1"></span>
+  <button id="run">Run tests</button>
+</header>
+<main>
+  <section>
+    <h2>Test status</h2>
+    <div class="stats">
+      <div class="stat"><b id="n-pass" style="color:var(--pass)">–</b>passing</div>
+      <div class="stat"><b id="n-fail" style="color:var(--fail)">–</b>failing</div>
+      <div class="stat"><b id="n-total">–</b>tests</div>
+    </div>
+    <div id="build-err"></div>
+  </section>
+  <section>
+    <h2>Feature completion</h2>
+    <div class="stats">
+      <div class="stat"><b id="f-done">–</b>features passing</div>
+      <div class="stat"><b id="f-total">–</b>planned</div>
+    </div>
+    <div class="bar" id="f-bar"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Request pipeline (built per route from its config)</h2>
+    <div class="pipeline" id="pipeline"></div>
+    <div class="legend">
+      <span><span class="dot" style="background:var(--pass)"></span>tests passing</span>
+      <span><span class="dot" style="background:var(--fail)"></span>tests failing</span>
+      <span><span class="dot" style="background:var(--todo)"></span>not started</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Features (build order)</h2>
+    <table id="features"></table>
+  </section>
+  <section>
+    <h2>Tests</h2>
+    <div class="tests"><table id="tests"></table></div>
+  </section>
+  <section class="wide">
+    <h2>Commit history</h2>
+    <ul class="commits" id="commits"></ul>
+  </section>
+</main>
+<script>
+// Pipeline stages in request order; each maps to the feature stages above.
+const STAGES = [
+  { id: "startup",   label: "Config",          note: "validated at startup" },
+  { id: "health",    label: "/health",         note: "always answered" },
+  { id: "route",     label: "Route match",     note: "404 · 405 · 400" },
+  { id: "auth",      label: "Auth",            note: "401 · 403" },
+  { id: "ratelimit", label: "Rate limit",      note: "429" },
+  { id: "transform", label: "Transforms",      note: "request ↓ / response ↑" },
+  { group: "per attempt", items: [
+    { id: "retry",   label: "Retry",           note: "backoff" },
+    { id: "breaker", label: "Circuit breaker", note: "503" },
+    { id: "balance", label: "Load balance",    note: "targets · health" },
+  ]},
+  { id: "proxy",     label: "Proxy",           note: "502 · 504 · SSE" },
+];
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function stageStatus(features, id) {
+  const fs = features.filter(f => f.stage === id);
+  if (fs.some(f => f.status === "failing")) return "failing";
+  if (fs.length && fs.every(f => f.status === "passing")) return "passing";
+  if (fs.some(f => f.status === "passing")) return "passing partial";
+  return "not_started";
+}
+
+function node(s, features) {
+  const st = stageStatus(features, s.id);
+  const partial = st.includes("partial") ? " <small>(partial)</small>" : "";
+  return `<div class="node ${st.split(" ")[0]}"><b>${s.label}${partial}</b><small>${s.note}</small></div>`;
+}
+
+function render(r) {
+  const tests = r.tests || [], features = r.features || [];
+  document.getElementById("when").textContent = r.running
+    ? "running tests…"
+    : r.started_at ? `last run ${new Date(r.started_at).toLocaleTimeString()} · ${r.duration}` : "";
+  document.getElementById("run").disabled = r.running;
+
+  const pass = tests.filter(t => t.result === "pass").length;
+  const fail = tests.filter(t => t.result === "fail").length;
+  document.getElementById("n-pass").textContent = pass;
+  document.getElementById("n-fail").textContent = fail;
+  document.getElementById("n-total").textContent = tests.length;
+  document.getElementById("build-err").innerHTML = r.build_error ? `<pre>${esc(r.build_error)}</pre>` : "";
+
+  const done = features.filter(f => f.status === "passing").length;
+  const failing = features.filter(f => f.status === "failing").length;
+  document.getElementById("f-done").textContent = done;
+  document.getElementById("f-total").textContent = features.length;
+  const pct = n => features.length ? (100 * n / features.length) + "%" : "0";
+  document.getElementById("f-bar").innerHTML =
+    `<span style="width:${pct(done)};background:var(--pass)"></span><span style="width:${pct(failing)};background:var(--fail)"></span>`;
+
+  document.getElementById("pipeline").innerHTML = STAGES.map(s => s.group
+    ? `<div class="group">${s.group}: ${s.items.map(i => node(i, features)).join('<span class="arrow">→</span>')}</div>`
+    : node(s, features)).join('<span class="arrow">→</span>');
+
+  document.getElementById("features").innerHTML =
+    `<tr><th>Feature</th><th>Config</th><th>Tests</th><th>Status</th></tr>` +
+    features.map(f => `<tr><td>${esc(f.name)}</td><td><code>${esc(f.config)}</code></td>
+      <td>${f.tests_total ? `${f.passed}/${f.tests_total}` : "–"}</td>
+      <td><span class="pill ${f.status}">${f.status.replace("_", " ")}</span></td></tr>`).join("");
+
+  document.getElementById("tests").innerHTML =
+    `<tr><th>Test</th><th>Package</th><th>Result</th></tr>` +
+    tests.map(t => `<tr><td>${esc(t.name)}${t.output ? `<pre>${esc(t.output)}</pre>` : ""}</td>
+      <td><code>${esc(t.package)}</code></td><td><span class="pill ${t.result}">${t.result || "?"}</span></td></tr>`).join("");
+
+  document.getElementById("commits").innerHTML = (r.commits || []).map(c => `<li>${esc(c)}</li>`).join("");
+}
+
+async function refresh() {
+  try {
+    const r = await (await fetch("api/status")).json();
+    render(r);
+    setTimeout(refresh, r.running ? 1000 : 5000);
+  } catch { setTimeout(refresh, 3000); }
+}
+document.getElementById("run").onclick = async () => {
+  await fetch("api/run", { method: "POST" });
+  refresh();
+};
+refresh();
+</script>
+</body>
+</html>
