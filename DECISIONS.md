@@ -157,6 +157,9 @@ The brief says ambiguities are intentional. Our calls:
   not implemented; they would need buffering (bounded, JSON only, skipping
   streams) and are logged as a startup warning when configured.
 - **Redirects** from upstreams are passed to the client, not followed.
+- **Balancing** starts in config order. Plain round robin ignores weights;
+  smooth weighted round robin breaks ties in config order, so weights 3:1
+  select A,A,B,A rather than serving all three A turns together.
 
 ## Streaming: SSE yes, WebSockets deferred
 

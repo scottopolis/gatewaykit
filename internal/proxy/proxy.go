@@ -22,7 +22,7 @@ import (
 type Proxy struct {
 	routePath   string
 	stripPrefix bool
-	target      *url.URL
+	balancer    *balancer
 	timeout     time.Duration
 	transport   http.RoundTripper
 	log         *slog.Logger
@@ -34,7 +34,7 @@ func New(route config.Route, transport http.RoundTripper, log *slog.Logger) *Pro
 	return &Proxy{
 		routePath:   route.Path,
 		stripPrefix: route.StripPrefix,
-		target:      route.Upstream.Targets[0].Parsed,
+		balancer:    newBalancer(route.Upstream),
 		timeout:     route.Upstream.Timeout.Duration,
 		transport:   transport,
 		log:         log,
@@ -59,7 +59,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	timer := time.AfterFunc(p.timeout, cancel)
 
-	resp, err := p.transport.RoundTrip(p.outboundRequest(ctx, r))
+	target := p.balancer.pick()
+	resp, err := p.transport.RoundTrip(p.outboundRequest(ctx, r, target))
 	timedOut := !timer.Stop()
 	var netErr net.Error
 
@@ -78,7 +79,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"timed out waiting for upstream response headers")
 		return
 	case err != nil:
-		p.log.Warn("upstream unreachable", "route", p.routePath, "target", p.target.Host, "err", err)
+		p.log.Warn("upstream unreachable", "route", p.routePath, "target", target.Host, "err", err)
 		respond.Error(w, http.StatusBadGateway, "bad_gateway", "upstream is unreachable")
 		return
 	}
@@ -96,9 +97,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // outboundRequest builds the request sent upstream: target URL, rewritten
 // path, and headers with hop-by-hop fields removed.
-func (p *Proxy) outboundRequest(ctx context.Context, r *http.Request) *http.Request {
-	u := *p.target
-	u.Path = strings.TrimSuffix(p.target.Path, "/") + p.upstreamPath(r.URL.Path)
+func (p *Proxy) outboundRequest(ctx context.Context, r *http.Request, target *url.URL) *http.Request {
+	u := *target
+	u.Path = strings.TrimSuffix(target.Path, "/") + p.upstreamPath(r.URL.Path)
 	u.RawPath = ""
 	u.RawQuery = r.URL.RawQuery
 
