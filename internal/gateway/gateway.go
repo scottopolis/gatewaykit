@@ -43,6 +43,9 @@ type route struct {
 	methods map[string]bool
 	allow   string // value of the Allow header on 405
 	handler http.Handler
+	// strip lists other routes' API key headers. A client may send its key
+	// to a public route; it must not reach that route's upstream either.
+	strip []string
 }
 
 // Middleware wraps the next stage of a route's pipeline. A feature such as
@@ -85,6 +88,13 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		g.routes = append(g.routes, r)
 	}
 	warnSharedUpstreams(cfg, g.log)
+	for _, rt := range g.routes {
+		for _, rc := range cfg.Routes {
+			if rc.Auth != nil && rc.Path != rt.path {
+				rt.strip = append(rt.strip, rc.Auth.Header)
+			}
+		}
+	}
 	// Longest prefix wins, so /api/users/admin beats /api/users beats /.
 	sort.SliceStable(g.routes, func(i, j int) bool { return len(g.routes[i].path) > len(g.routes[j].path) })
 	return g, nil
@@ -213,6 +223,9 @@ func (g *Gateway) serve(w *recorder, r *http.Request) {
 		w.Header().Set("Allow", rt.allow)
 		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method+" is not allowed on "+rt.path)
 		return
+	}
+	for _, h := range rt.strip {
+		r.Header.Del(h)
 	}
 	rt.handler.ServeHTTP(w, r)
 }

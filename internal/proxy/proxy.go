@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -75,6 +76,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond.Error(w, 503, "upstream_overloaded", "too many in-flight requests on this route")
 		return
 	}
+	// Bound how long the client may take to send its body. Without this, a
+	// client that sends a few bytes of a declared body and stops holds the
+	// connection and an in-flight slot forever (found by the attack test).
+	// Cleared once upstream headers arrive, so streams are not cut off.
+	clientRead := http.NewResponseController(w)
+	// Only for requests with a body: once a body is fully read, Go's server
+	// watches the connection with the same deadline, so it gets one second of
+	// margin to let the upstream header timeout (504) fire first.
+	if r.ContentLength != 0 {
+		_ = clientRead.SetReadDeadline(time.Now().Add(p.timeout + time.Second))
+	}
 	attempts := 1
 	var delay time.Duration
 	var replay []byte
@@ -95,6 +107,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				var tooLarge *http.MaxBytesError
 				if errors.As(err, &tooLarge) {
 					respond.Error(w, 413, "payload_too_large", "retryable request body exceeds 10 MiB")
+				} else if errors.Is(err, os.ErrDeadlineExceeded) {
+					respond.Error(w, 408, "request_timeout", "request body was not received in time")
 				} else {
 					respond.Error(w, 400, "bad_request", "could not read request body")
 				}
@@ -156,6 +170,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		_ = clientRead.SetReadDeadline(time.Time{})
 		// A stream can stay open for hours, so its healthy headers are the
 		// breaker's verdict; waiting for the stream to end would leave a
 		// half-open breaker rejecting everyone else until then.

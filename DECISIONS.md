@@ -266,6 +266,24 @@ Known limits, not fixed in the time box:
   that adds a hop-by-hop header (e.g. `Connection`) has it removed. Rejecting
   such names at config load would make this explicit.
 
+## Black-box attack (subagent against the running binary)
+
+A subagent attacked the real gateway with the example config: about 111 path,
+encoding, absolute-form and header variants against auth; 50 concurrent
+requests at a limit of 10; huge headers and bodies; 600 connections; bad
+configs. Auth, rate limits, health, and config validation all held. It found:
+
+- **Fixed: an API key sent to a public route reached that route's upstream.**
+  Every route now strips the other routes' auth headers before forwarding.
+- **Fixed: a client that declared a body and then stalled held the connection
+  and an in-flight slot forever** (Go's server waits to drain the body before
+  writing the response). Requests with a body now get a read deadline of the
+  route timeout plus one second; the retry buffer returns 408 on expiry.
+- **Known limit: a malformed chunked body returns 502** (blamed on the
+  upstream) instead of 400. Telling client-body errors apart from upstream
+  errors inside `RoundTrip` needs a wrapping reader; on a route with a breaker
+  these could count as upstream failures.
+
 ## Production deployment
 
 The listener serves plain HTTP. Before real API keys are sent, terminate TLS

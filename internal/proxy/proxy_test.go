@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -252,5 +253,33 @@ func assertGatewayError(t *testing.T, resp *http.Response, status int, code stri
 	}
 	if resp.StatusCode != status || body["error"] != code || body["message"] == "" {
 		t.Errorf("got %d %v, want %d with error %q", resp.StatusCode, body, status, code)
+	}
+}
+
+// Found by the attack subagent: a client that declares a body and then stalls
+// must not hold the connection forever.
+func TestProxy_StalledRequestBodyIsCutOffAtTheTimeout(t *testing.T) {
+	for _, route := range []string{
+		`{path: /, methods: [POST], upstream: {url: "$UPSTREAM", timeout: 200ms}}`, // cut off at 1.2s
+		`{path: /, methods: [POST], upstream: {url: "$UPSTREAM", timeout: 200ms}, retry: {attempts: 2}}`,
+	} {
+		up := testutil.NewUpstream(t, "u")
+		gw := newProxy(t, route, up.URL)
+		conn, err := net.Dial("tcp", strings.TrimPrefix(gw.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(conn, "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nab")
+		conn.SetDeadline(time.Now().Add(4 * time.Second))
+		start := time.Now()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err == nil {
+			resp.Body.Close()
+		}
+		conn.Close()
+		// Either an error response or a closed connection is fine; hanging is not.
+		if time.Since(start) > 2500*time.Millisecond {
+			t.Errorf("%s: stalled upload held the connection for %v", route, time.Since(start))
+		}
 	}
 }

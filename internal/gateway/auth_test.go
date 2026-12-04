@@ -126,3 +126,16 @@ func TestAuth_RunsBeforeMethodIsForwardedAndAfterMethodCheck(t *testing.T) {
 		t.Errorf("POST without key -> %d, want 401", resp.StatusCode)
 	}
 }
+
+// Found by the attack subagent: a key sent to a public route was forwarded.
+func TestAuth_KeySentToPublicRouteNeverReachesItsUpstream(t *testing.T) {
+	internal := testutil.NewUpstream(t, "internal")
+	public := testutil.NewUpstream(t, "public")
+	gw := startGateway(t, authConfig, nil, internal, public)
+	if resp, _ := authRequest(t, gw.URL+"/api/users", "sk_live_abc123"); resp.StatusCode != 200 {
+		t.Fatalf("got %d", resp.StatusCode)
+	}
+	if got := public.Last(t).Header.Get("X-API-Key"); got != "" {
+		t.Errorf("public upstream received the API key %q", got)
+	}
+}
