@@ -88,9 +88,13 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		g.routes = append(g.routes, r)
 	}
 	warnSharedUpstreams(cfg, g.log)
-	for _, rt := range g.routes {
+	for i, rt := range g.routes {
+		own := "" // this route's auth header; its auth stage removes it after checking
+		if a := cfg.Routes[i].Auth; a != nil {
+			own = http.CanonicalHeaderKey(a.Header)
+		}
 		for _, rc := range cfg.Routes {
-			if rc.Auth != nil && rc.Path != rt.path {
+			if rc.Auth != nil && http.CanonicalHeaderKey(rc.Auth.Header) != own {
 				rt.strip = append(rt.strip, rc.Auth.Header)
 			}
 		}

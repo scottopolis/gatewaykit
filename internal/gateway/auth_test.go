@@ -139,3 +139,31 @@ func TestAuth_KeySentToPublicRouteNeverReachesItsUpstream(t *testing.T) {
 		t.Errorf("public upstream received the API key %q", got)
 	}
 }
+
+// Review finding: two protected routes sharing one header name (in any
+// casing) must each accept their own keys, and a public route still never
+// forwards either key.
+func TestAuth_ProtectedRoutesSharingAHeaderBothWork(t *testing.T) {
+	a := testutil.NewUpstream(t, "a")
+	b := testutil.NewUpstream(t, "b")
+	pub := testutil.NewUpstream(t, "pub")
+	gw := startGateway(t, `
+routes:
+  - {path: /a, methods: [GET], upstream: {url: "$a"}, auth: {type: api_key, header: X-API-Key, keys: [ka]}}
+  - {path: /b, methods: [GET], upstream: {url: "$b"}, auth: {type: api_key, header: x-api-key, keys: [kb]}}
+  - {path: /pub, methods: [GET], upstream: {url: "$pub"}}
+`, nil, a, b, pub)
+	for _, tc := range []struct{ path, key string }{{"/a", "ka"}, {"/b", "kb"}} {
+		resp, _ := authRequest(t, gw.URL+tc.path, tc.key)
+		if resp.StatusCode != 200 {
+			t.Errorf("%s with its own key: %d, want 200", tc.path, resp.StatusCode)
+		}
+	}
+	if resp, _ := authRequest(t, gw.URL+"/b", "ka"); resp.StatusCode != 403 {
+		t.Errorf("/b with /a's key: %d, want 403", resp.StatusCode)
+	}
+	authRequest(t, gw.URL+"/pub", "ka")
+	if got := pub.Last(t).Header.Get("X-API-Key"); got != "" {
+		t.Errorf("public upstream received %q", got)
+	}
+}

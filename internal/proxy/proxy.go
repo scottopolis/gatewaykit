@@ -79,7 +79,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Bound how long the client may take to send its body. Without this, a
 	// client that sends a few bytes of a declared body and stops holds the
 	// connection and an in-flight slot forever (found by the attack test).
-	// Cleared once upstream headers arrive, so streams are not cut off.
+	// Not cleared early: an upstream can answer before the upload finishes.
+	// Once the body reaches EOF, Go's server resets the deadline itself, so
+	// long responses and streams are not cut off.
 	clientRead := http.NewResponseController(w)
 	// Only for requests with a body: once a body is fully read, Go's server
 	// watches the connection with the same deadline, so it gets one second of
@@ -170,7 +172,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_ = clientRead.SetReadDeadline(time.Time{})
 		// A stream can stay open for hours, so its healthy headers are the
 		// breaker's verdict; waiting for the stream to end would leave a
 		// half-open breaker rejecting everyone else until then.

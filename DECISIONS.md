@@ -284,6 +284,22 @@ configs. Auth, rate limits, health, and config validation all held. It found:
   errors inside `RoundTrip` needs a wrapping reader; on a route with a breaker
   these could count as upstream failures.
 
+## Review of the fixes (GPT-6.2 Astra), at 58f4670
+
+- **Fixed (High): stripping other routes' auth headers broke routes that
+  share a header name.** Two protected routes both using `X-API-Key` each
+  deleted their own credential before auth ran, so every request got 401.
+  A route now never strips its own auth header (compared case-insensitively).
+- **Fixed (High): the upload deadline was cleared when upstream headers
+  arrived,** but an upstream can answer before the upload ends. It now stays
+  until the body reaches EOF, where Go's server resets it.
+- **Known limits:** the upload deadline is a total cap (timeout + 1s), not an
+  idle timer, so a slow-but-steady large upload on a retry route gets 408;
+  requests rejected before the proxy (401, 404, 429, 503 overloaded) rely on
+  the server's own drain limits for an unfinished body; after an SSE trial
+  succeeds, a later stream failure is not counted by the breaker;
+  `Content-Length` and `Expect` should also be reserved as auth header names.
+
 ## Production deployment
 
 The listener serves plain HTTP. Before real API keys are sent, terminate TLS

@@ -273,8 +273,14 @@ func TestProxy_StalledRequestBodyIsCutOffAtTheTimeout(t *testing.T) {
 		conn.SetDeadline(time.Now().Add(4 * time.Second))
 		start := time.Now()
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		status := 0
 		if err == nil {
+			status = resp.StatusCode
 			resp.Body.Close()
+		}
+		// The retry route buffers the body itself, so it must answer 408.
+		if strings.Contains(route, "retry") && status != 408 {
+			t.Errorf("retry route: status %d (err %v), want 408", status, err)
 		}
 		conn.Close()
 		// Either an error response or a closed connection is fine; hanging is not.
