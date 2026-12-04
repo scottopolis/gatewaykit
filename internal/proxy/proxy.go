@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,12 +20,15 @@ import (
 	"github.com/scottopolis/gatewaykit/internal/respond"
 )
 
+const maxInFlight = 512
+
 // Proxy forwards requests for one route.
 type Proxy struct {
 	routePath   string
 	stripPrefix bool
 	balancer    *balancer
 	breaker     *breaker
+	slots       chan struct{}
 	retry       *config.Retry
 	wait        func(context.Context, time.Duration) bool
 	timeout     time.Duration
@@ -41,6 +45,7 @@ func New(route config.Route, transport http.RoundTripper, log *slog.Logger, now 
 	}
 	return &Proxy{
 		breaker:     b,
+		slots:       make(chan struct{}, maxInFlight),
 		routePath:   route.Path,
 		stripPrefix: route.StripPrefix,
 		balancer:    newBalancer(route.Upstream),
@@ -63,6 +68,13 @@ func NewTransport() *http.Transport {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	default:
+		respond.Error(w, 503, "upstream_overloaded", "too many in-flight requests on this route")
+		return
+	}
 	attempts := 1
 	var delay time.Duration
 	var replay []byte
@@ -144,7 +156,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		err = p.writeResponse(w, resp)
+		err = p.writeResponse(w, resp, cancel)
 		if !failed {
 			if r.Context().Err() != nil {
 				p.breaker.abandon(epoch)
@@ -158,13 +170,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-}
-
-func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) error {
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	_ = http.NewResponseController(w).Flush()
-	return stream(w, resp.Body)
 }
 
 // outboundRequest builds the request sent upstream: target URL, rewritten
@@ -249,13 +254,28 @@ func copyHeaders(dst, src http.Header) {
 	removeHopByHop(dst)
 }
 
-// stream copies the body to the client, flushing after every chunk so
-// streamed responses (SSE) reach the client as they are produced.
-func stream(w http.ResponseWriter, body io.Reader) error {
+// Flush each chunk. Limit the wait for upstream bytes, not total stream time
+// or time spent writing downstream. SSE can legitimately be silent indefinitely.
+func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc) error {
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
+	_ = rc.Flush()
 	buf := make([]byte, 32*1024)
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	var idle *time.Timer
 	for {
-		n, err := body.Read(buf)
+		if mediaType != "text/event-stream" {
+			if idle == nil {
+				idle = time.AfterFunc(p.timeout, cancel)
+			} else {
+				idle.Reset(p.timeout)
+			}
+		}
+		n, err := resp.Body.Read(buf)
+		if idle != nil && !idle.Stop() {
+			return context.DeadlineExceeded
+		}
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr

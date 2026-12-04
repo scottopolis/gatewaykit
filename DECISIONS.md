@@ -140,8 +140,13 @@ The brief says ambiguities are intentional. Our calls:
   startup rather than letting traffic through.
 - **Client IP** for `per: ip` comes from the TCP connection, not
   `X-Forwarded-For`, which clients can forge.
-- **Timeouts cover the wait for response headers**, not the whole body.
-  A total-time limit would cut every long-lived stream (SSE).
+- **Timeouts** limit the wait for headers and each wait for upstream body
+  bytes, not the total response duration. A stalled body aborts the connection
+  rather than returning a clean partial response. SSE has no body-idle deadline:
+  an idle subscription stays connected until the client disconnects or upstream ends.
+- **In-flight requests** are limited to 512 per route, including uploads,
+  backoff and streams. A full route rejects new requests with 503 instead of
+  queuing more work. A retry keeps its original slot.
 - **Retries** count total attempts, picking another target after a fixed or
   doubling delay. Only retry-enabled routes buffer request bodies (10 MiB max).
   GET, HEAD, PUT, DELETE and OPTIONS can replay on configured statuses, timeout
