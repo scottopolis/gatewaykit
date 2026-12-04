@@ -12,6 +12,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os/exec"
@@ -114,8 +115,15 @@ func (s *server) run() {
 	cmd := exec.Command("go", "test", "-race", "-count=1", "-json", "./...")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, _ := cmd.Output() // a failing test exits non-zero; the JSON says why
+	out, err := cmd.Output()
 	tests := parseTestJSON(out)
+	if err != nil {
+		fmt.Fprintf(&stderr, "\ngo test: %v", err)
+		// Failures sort first. If Go exited before reporting one, show the run itself as failed.
+		if len(tests) == 0 || tests[0].Result != "fail" {
+			tests = append(tests, Test{Name: "go test", Result: "fail"})
+		}
+	}
 
 	report := Report{
 		StartedAt: start,
@@ -141,13 +149,23 @@ func parseTestJSON(out []byte) []Test {
 		Output  string
 	}
 	byKey := map[string]*Test{}
+	failedTest := map[string]bool{}
 	var order []string
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
 		var e event
-		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Test == "" || strings.Contains(e.Test, "/") {
+		if json.Unmarshal(sc.Bytes(), &e) != nil || strings.Contains(e.Test, "/") {
 			continue
+		}
+		if e.Test == "" {
+			// A failed test also fails its package; report it only once.
+			if e.Action != "fail" || failedTest[e.Package] {
+				continue
+			}
+			e.Test = "Package failed"
+		} else if e.Action == "fail" {
+			failedTest[e.Package] = true
 		}
 		key := e.Package + "." + e.Test
 		t, ok := byKey[key]

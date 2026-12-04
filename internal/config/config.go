@@ -153,6 +153,12 @@ func Parse(data []byte) (*Config, error) {
 		}
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, errors.New("config must contain only one YAML document")
+	} else if err != io.EOF {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
@@ -196,14 +202,14 @@ func (c *Config) normalize() error {
 }
 
 func (r *Route) normalize(v *validator, where string, g *Gateway) {
-	if len(r.Path) > 1 {
-		r.Path = strings.TrimSuffix(r.Path, "/")
-	}
+	clean := path.Clean(r.Path)
 	switch {
 	case !strings.HasPrefix(r.Path, "/"):
 		v.add(where+".path", "must start with \"/\", got %q", r.Path)
-	case path.Clean(r.Path) != r.Path || strings.ContainsAny(r.Path, "?#%\\"):
+	case strings.ContainsAny(r.Path, "?#%\\") || (r.Path != clean && r.Path != strings.TrimSuffix(clean, "/")+"/"):
 		v.add(where+".path", "must be a clean path such as \"/api/users\", got %q", r.Path)
+	default:
+		r.Path = clean
 	}
 
 	if len(r.Methods) == 0 {
@@ -317,6 +323,14 @@ func (u *Upstream) normalize(v *validator, where string, globalTimeout Duration)
 		parsed, err := url.Parse(t.URL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			v.add(field, "must be an absolute http(s) URL, got %q", t.URL)
+			continue
+		}
+		if parsed.User != nil || strings.ContainsAny(t.URL, "?#") {
+			v.add(field, "must not contain user info, a query, or a fragment")
+			continue
+		}
+		if parsed.RawPath != "" {
+			v.add(field, "must not contain a non-canonical escaped path")
 			continue
 		}
 		t.Parsed = parsed

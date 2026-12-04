@@ -101,6 +101,13 @@ func TestConfig_RejectsInvalidConfig(t *testing.T) {
 	}{
 		{"empty", "", "config is empty"},
 		{"not yaml", "routes: [", "parse config"},
+		{"extra document", route("---\nroutes: []\n"), "one YAML document"},
+		{"malformed extra document", route("---\n["), "parse config"},
+		{"double slash", strings.Replace(route(""), "path: /a", "path: //", 1), "must be a clean path"},
+		{"target query", strings.Replace(route(""), "http://u", "http://u/base?token=x", 1), "query"},
+		{"target fragment", strings.Replace(route(""), "http://u", "http://u/base#part", 1), "fragment"},
+		{"target credentials", strings.Replace(route(""), "http://u", "http://name:secret@u", 1), "user info"},
+		{"escaped target separator", strings.Replace(route(""), "http://u", "http://u/a%2Fb", 1), "escaped path"},
 		{"unknown field (typo)", route("    auht: {type: api_key}\n"), "field auht not found"},
 		{"no routes", "gateway: {port: 8080}\n", "routes: at least one route"},
 		{"port out of range", "gateway: {port: 70000}\n" + route(""), "gateway.port"},

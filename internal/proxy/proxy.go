@@ -61,6 +61,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.transport.RoundTrip(p.outboundRequest(ctx, r))
 	timedOut := !timer.Stop()
+	var netErr net.Error
 
 	switch {
 	case r.Context().Err() != nil:
@@ -69,12 +70,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			resp.Body.Close()
 		}
 		return
-	case timedOut:
+	case timedOut || (errors.As(err, &netErr) && netErr.Timeout()):
 		if resp != nil {
 			resp.Body.Close()
 		}
 		respond.Error(w, http.StatusGatewayTimeout, "upstream_timeout",
-			"upstream did not respond within "+p.timeout.String())
+			"timed out waiting for upstream response headers")
 		return
 	case err != nil:
 		p.log.Warn("upstream unreachable", "route", p.routePath, "target", p.target.Host, "err", err)
@@ -85,9 +86,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	if err := stream(w, resp.Body); err != nil && !errors.Is(err, context.Canceled) {
-		// Headers are already sent, so the client sees a truncated body.
+	_ = http.NewResponseController(w).Flush()
+	if err := stream(w, resp.Body); err != nil && r.Context().Err() == nil {
+		// Headers are already sent. Abort so the client cannot mistake a partial body for EOF.
 		p.log.Warn("response stream interrupted", "route", p.routePath, "err", err)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -114,6 +117,7 @@ func (p *Proxy) outboundRequest(ctx context.Context, r *http.Request) *http.Requ
 	// The gateway is the edge: it replaces, rather than appends to, any
 	// X-Forwarded-For the client sent, so upstreams see the real client IP.
 	out.Header.Set("X-Forwarded-For", ClientIP(r))
+	out.Header.Del("Forwarded")
 	out.Header.Set("X-Forwarded-Host", r.Host)
 	proto := "http"
 	if r.TLS != nil {

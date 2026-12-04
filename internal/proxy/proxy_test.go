@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -44,6 +45,7 @@ func TestProxy_ForwardsRequestAndResponse(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Custom", "kept")
 	req.Header.Set("X-Forwarded-For", "6.6.6.6") // forged by the client
+	req.Header.Set("Forwarded", "for=6.6.6.6")
 	req.Header.Set("Proxy-Authorization", "hop-by-hop secret")
 	req.Header["User-Agent"] = []string{""} // client sends no User-Agent
 	resp, err := http.DefaultClient.Do(req)
@@ -75,6 +77,9 @@ func TestProxy_ForwardsRequestAndResponse(t *testing.T) {
 	}
 	if xff := got.Header.Get("X-Forwarded-For"); xff != "127.0.0.1" {
 		t.Errorf("X-Forwarded-For = %q, want the real client IP only", xff)
+	}
+	if got.Header.Get("Forwarded") != "" {
+		t.Error("client-supplied Forwarded reached upstream")
 	}
 	if got.Header.Get("User-Agent") != "" {
 		t.Errorf("gateway must not invent a User-Agent, got %q", got.Header.Get("User-Agent"))
@@ -158,38 +163,76 @@ func TestProxy_SlowUpstreamIs504WithinTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
 		t.Errorf("took %v, timeout is 100ms", elapsed)
 	}
+	if got := up.Last(t).Path; got != "/x" {
+		t.Errorf("upstream path = %q, want /x", got)
+	}
 	assertGatewayError(t, resp, 504, "upstream_timeout")
+}
+
+func TestProxy_TransportTimeoutIs504(t *testing.T) {
+	up := testutil.NewUpstream(t, "slow headers")
+	up.Handle(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	gw := newProxy(t, `{path: /, methods: [GET], upstream: {url: "$UPSTREAM"}}`, up.URL)
+	gw.Config.Handler.(*Proxy).transport.(*http.Transport).ResponseHeaderTimeout = 100 * time.Millisecond
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(gw.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGatewayError(t, resp, 504, "upstream_timeout")
+}
+
+func TestProxy_InterruptedBodyIsNotCleanEOF(t *testing.T) {
+	up := testutil.NewUpstream(t, "interrupted")
+	up.Handle(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "partial")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	gw := newProxy(t, `{path: /, methods: [GET], upstream: {url: "$UPSTREAM"}}`, up.URL)
+	resp, err := http.Get(gw.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if string(body) != "partial" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read %q, %v; want partial body and unexpected EOF", body, err)
+	}
 }
 
 // SSE: the timeout limits the wait for headers only, and each event must
 // reach the client as soon as the upstream sends it.
 func TestProxy_StreamsSSEPastTimeoutAndFlushesEachEvent(t *testing.T) {
 	up := testutil.NewUpstream(t, "sse")
-	next := make(chan struct{})
+	next := make(chan struct{}, 1)
 	up.Handle(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
 		for i := 0; i < 3; i++ {
+			select {
+			case <-next:
+			case <-r.Context().Done():
+				return
+			}
 			io.WriteString(w, "data: event"+string(rune('0'+i))+"\n\n")
 			w.(http.Flusher).Flush()
-			<-next // wait until the test has read this event through the gateway
-			time.Sleep(60 * time.Millisecond)
 		}
 	})
 	gw := newProxy(t, `{path: /, methods: [GET], upstream: {url: "$UPSTREAM", timeout: 100ms}}`, up.URL)
 
-	resp, err := http.Get(gw.URL + "/events")
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(gw.URL + "/events")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	time.Sleep(120 * time.Millisecond) // stream must survive the header timeout
 	lines := bufio.NewScanner(resp.Body)
 	for i := 0; i < 3; i++ {
-		// If the gateway buffered the body, this read would block forever,
-		// because the upstream waits for us before sending the next event.
+		next <- struct{}{} // only release an event after headers / previous event arrive
 		if !lines.Scan() {
 			t.Fatalf("stream ended early at event %d: %v", i, lines.Err())
 		}
@@ -197,9 +240,7 @@ func TestProxy_StreamsSSEPastTimeoutAndFlushesEachEvent(t *testing.T) {
 			t.Fatalf("got %q, want %q", lines.Text(), want)
 		}
 		lines.Scan() // blank line between events
-		next <- struct{}{}
 	}
-	// 3 x 60ms is well past the 100ms timeout, and the stream still completed.
 }
 
 func assertGatewayError(t *testing.T, resp *http.Response, status int, code string) {
