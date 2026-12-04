@@ -1,0 +1,167 @@
+// Package gateway turns a validated config into an http.Handler.
+//
+// For every request: /health is answered directly; otherwise the path is
+// checked, the longest matching route is found (404 if none), the method is
+// checked (405), and the request enters that route's pipeline. Each route's
+// pipeline is built once, at startup, from only the features it configures.
+package gateway
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/scottopolis/gatewaykit/internal/config"
+	"github.com/scottopolis/gatewaykit/internal/proxy"
+	"github.com/scottopolis/gatewaykit/internal/respond"
+)
+
+// Options holds dependencies that tests replace. Zero values use real ones.
+type Options struct {
+	Logger *slog.Logger
+	Now    func() time.Time // the clock; tests advance it instead of sleeping
+}
+
+// Gateway is the root handler.
+type Gateway struct {
+	routes  []*route // sorted longest path first
+	started time.Time
+	now     func() time.Time
+	log     *slog.Logger
+}
+
+type route struct {
+	path    string
+	methods map[string]bool
+	allow   string // value of the Allow header on 405
+	handler http.Handler
+}
+
+// Middleware wraps the next stage of a route's pipeline. A feature such as
+// auth or rate limiting is one Middleware built from its config block.
+type Middleware func(next http.Handler) http.Handler
+
+// New builds the gateway. cfg must come from config.Parse or config.Load.
+func New(cfg *config.Config, opts Options) (*Gateway, error) {
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	g := &Gateway{started: opts.Now(), now: opts.Now, log: opts.Logger}
+	transport := proxy.NewTransport()
+
+	for _, rc := range cfg.Routes {
+		r := &route{path: rc.Path, methods: map[string]bool{}}
+		for _, m := range rc.Methods {
+			r.methods[m] = true
+		}
+		r.allow = strings.Join(rc.Methods, ", ")
+
+		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log))
+		if err != nil {
+			return nil, fmt.Errorf("route %s: %w", rc.Path, err)
+		}
+		r.handler = h
+		g.routes = append(g.routes, r)
+	}
+	// Longest prefix wins, so /api/users/admin beats /api/users beats /.
+	sort.SliceStable(g.routes, func(i, j int) bool { return len(g.routes[i].path) > len(g.routes[j].path) })
+	return g, nil
+}
+
+// buildPipeline wraps the proxy in the stages this route configures. Stages
+// listed first run first on the request (and last on the response).
+func buildPipeline(rc config.Route, terminal http.Handler) (http.Handler, error) {
+	var stages []Middleware
+	// Feature stages are appended here as they are implemented.
+
+	h := terminal
+	for i := len(stages) - 1; i >= 0; i-- {
+		h = stages[i](h)
+	}
+	return h, nil
+}
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		// A bug in one request must not take down the gateway. (net/http
+		// would also recover, but it drops the connection with no response.)
+		if v := recover(); v != nil {
+			if v == http.ErrAbortHandler {
+				panic(v)
+			}
+			g.log.Error("panic serving request", "path", r.URL.Path, "panic", v)
+			respond.Error(w, http.StatusInternalServerError, "internal_error", "internal gateway error")
+		}
+	}()
+
+	if r.URL.Path == "/health" {
+		g.health(w, r)
+		return
+	}
+	if !isCanonical(r.URL) {
+		respond.Error(w, http.StatusBadRequest, "bad_request", "path must not contain '.', '..', '//', or encoded slashes")
+		return
+	}
+	rt := g.match(r.URL.Path)
+	if rt == nil {
+		respond.Error(w, http.StatusNotFound, "not_found", "no route matches "+r.URL.Path)
+		return
+	}
+	if !rt.methods[r.Method] {
+		w.Header().Set("Allow", rt.allow)
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method+" is not allowed on "+rt.path)
+		return
+	}
+	rt.handler.ServeHTTP(w, r)
+}
+
+func (g *Gateway) health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET /health")
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{
+		"status":         "healthy",
+		"uptime_seconds": int(g.now().Sub(g.started).Seconds()),
+	})
+}
+
+// match returns the longest route whose path is a prefix of p on a segment
+// boundary: /api/users matches /api/users and /api/users/1, not /api/usersx.
+func (g *Gateway) match(p string) *route {
+	for _, rt := range g.routes {
+		if rt.path == "/" || p == rt.path || strings.HasPrefix(p, rt.path+"/") {
+			return rt
+		}
+	}
+	return nil
+}
+
+// isCanonical rejects paths that could be matched against one route's
+// policies here but resolved to a different path by the upstream, such as
+// /api/public/../internal or /api/public%2F..%2Finternal.
+func isCanonical(u *url.URL) bool {
+	p := u.Path
+	if !strings.HasPrefix(p, "/") || strings.Contains(p, "//") {
+		return false
+	}
+	if strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") || strings.Contains(p, "\\") {
+		return false
+	}
+	// path.Clean removes a trailing slash, which is legitimate, so compare
+	// without it.
+	trimmed := p
+	if len(p) > 1 {
+		trimmed = strings.TrimSuffix(p, "/")
+	}
+	return path.Clean(trimmed) == trimmed
+}
