@@ -21,6 +21,7 @@ import (
 	"github.com/scottopolis/gatewaykit/internal/proxy"
 	"github.com/scottopolis/gatewaykit/internal/ratelimit"
 	"github.com/scottopolis/gatewaykit/internal/respond"
+	"github.com/scottopolis/gatewaykit/internal/transform"
 )
 
 // Options holds dependencies that tests replace. Zero values use real ones.
@@ -106,8 +107,8 @@ func notImplemented(rc config.Route) []string {
 	add(rc.Retry != nil, "retry")
 	add(rc.CircuitBreaker != nil, "circuit_breaker")
 	add(rc.HealthCheck != nil, "health_check")
-	add(rc.RequestTransform != nil, "request_transform")
-	add(rc.ResponseTransform != nil, "response_transform")
+	add(rc.RequestTransform != nil && rc.RequestTransform.Body != nil, "request_transform.body")
+	add(rc.ResponseTransform != nil && rc.ResponseTransform.Body != nil, "response_transform.body")
 	return out
 }
 
@@ -150,6 +151,14 @@ func buildPipeline(rc config.Route, terminal http.Handler, now func() time.Time)
 	// each route by the config package), so routes never share a quota.
 	if rc.RateLimit != nil {
 		stages = append(stages, ratelimit.New(*rc.RateLimit, now).Middleware)
+	}
+	// Transforms run on requests that passed auth and rate limiting. The
+	// response transform also covers the gateway's own 502/504 responses.
+	if t := rc.RequestTransform; t != nil && t.Headers != nil {
+		stages = append(stages, transform.RequestHeaders(*t.Headers, rc.Path, now))
+	}
+	if t := rc.ResponseTransform; t != nil && t.Headers != nil {
+		stages = append(stages, transform.ResponseHeaders(*t.Headers, rc.Path, now))
 	}
 
 	h := terminal

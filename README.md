@@ -76,7 +76,7 @@ test names to features. It is a development aid, not part of the gateway.
 - [ ] Load balancing: `round_robin`, `weighted_round_robin` (in progress)
 - [ ] Retry with fixed / exponential backoff (in progress)
 - [ ] Circuit breaker, 503 with `retry_after` (in progress)
-- [ ] Header transforms (request / response)
+- [x] Header transforms (request / response), with `$request_time`, `$response_time`, `$route_path`
 - [ ] Body transforms (mapping, envelope)
 - [ ] Active health checks
 
@@ -94,6 +94,7 @@ internal/config     parse, validate, apply defaults
 internal/gateway    /health, routing, access log, per-route pipeline
 internal/auth       api_key middleware
 internal/ratelimit  rate limiting middleware
+internal/transform  header transforms
 internal/proxy      forwarding to upstreams
 internal/respond    the JSON error format
 internal/testutil   scriptable fake upstream for tests

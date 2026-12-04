@@ -150,6 +150,12 @@ The brief says ambiguities are intentional. Our calls:
 - **Body transforms** apply only to JSON bodies; anything else passes through
   unchanged. Streams (`text/event-stream`) are never buffered or transformed.
 - **`$request_time` / `$response_time`** are RFC 3339 timestamps (UTC).
+- **Header transforms remove, then add**, so a header listed in both ends up
+  with the configured value, never the client's. Response headers are changed
+  at the moment they are sent, so nothing is buffered and SSE still streams,
+  and the gateway's own 502/504 responses get them too. Body transforms are
+  not implemented; they would need buffering (bounded, JSON only, skipping
+  streams) and are logged as a startup warning when configured.
 - **Redirects** from upstreams are passed to the client, not followed.
 
 ## Streaming: SSE yes, WebSockets deferred
@@ -283,10 +289,10 @@ code and checked each other.
 
 Done, with tests: config loading and validation, `/health`, routing with
 404/405/400, hand-written proxying (timeouts, `strip_prefix`, SSE), access
-log, fail-closed startup, API key auth, rate limiting.
+log, fail-closed startup, API key auth, rate limiting, header transforms.
 
 In progress: load balancing, retry and circuit breaker
-(the per-attempt loop), header transforms.
+(the per-attempt loop).
 
 Not implemented yet (logged as a warning at startup when configured): see the
 list above. WebSockets are deferred (see Streaming).
