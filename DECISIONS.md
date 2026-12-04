@@ -216,10 +216,19 @@ code and checked each other.
 - **One main agent on the critical path** (Claude Opus) built the features in
   order, each with tests in the same commit, because they all plug into the
   same pipeline and splitting them would cause conflicts.
-- **Independent reviewers from other models at each milestone.** After the
-  foundation, a separate thread on a different model (Claude Fable) reviewed
-  `main` read-only as a skeptic. A different model is more likely to catch
-  mistakes the author's model shares. Later reviews run on GPT-6.2 Astra.
+- **Independent reviewers from other models at each milestone.** A different
+  model is more likely to catch mistakes the author's model shares. The
+  foundation got two reviews of `main`, both read-only:
+  - **Gemini 4 Neon** reviewed it against the grading rubric. It drove the
+    priorities: freeze the dashboard, put retry/breaker/balancing in a
+    per-attempt loop inside the proxy rather than outer middleware, warn about
+    configured-but-unimplemented features, add a structured access log, accept
+    a `-config` flag, and document how to add a feature.
+  - **Claude Fable** reviewed it as a skeptic, looking for bugs and security
+    holes, and found the correctness issues listed under "Bugs our own checks
+    caught".
+
+  Later reviews run on GPT-6.2 Astra.
 - **Parallel fixes with file ownership.** The review's findings were split: a
   parallel thread (GPT-6.2 Astra) fixed `internal/config`, `internal/proxy`, and
   the dashboard, while the main thread built logging and auth in
