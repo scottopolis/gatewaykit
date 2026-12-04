@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -28,12 +29,19 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
-	path := os.Getenv("GATEWAY_CONFIG")
-	if len(os.Args) > 1 {
-		path = os.Args[1]
+	// Accept the config path as -config, a positional argument, or
+	// GATEWAY_CONFIG, in that order of precedence.
+	flagPath := flag.String("config", "", "path to the gateway YAML config")
+	flag.Parse()
+	path := *flagPath
+	if path == "" {
+		path = flag.Arg(0)
 	}
 	if path == "" {
-		return errors.New("usage: gateway <config.yaml> (or set GATEWAY_CONFIG)")
+		path = os.Getenv("GATEWAY_CONFIG")
+	}
+	if path == "" {
+		return errors.New("usage: gateway -config <config.yaml> (or a positional path, or GATEWAY_CONFIG)")
 	}
 	cfg, err := config.Load(path)
 	if err != nil {

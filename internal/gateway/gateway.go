@@ -64,6 +64,16 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 		}
 		r.allow = strings.Join(rc.Methods, ", ")
 
+		// The config package parses the whole schema, so any valid config
+		// loads. Features not built yet are reported, never silently ignored,
+		// and a missing security feature stops startup (fail closed).
+		for _, feature := range notImplemented(rc) {
+			if securityFeatures[feature] {
+				return nil, fmt.Errorf("route %s: %s is configured but not implemented; refusing to serve it unprotected", rc.Path, feature)
+			}
+			g.log.Warn("feature configured but not implemented", "route", rc.Path, "feature", feature)
+		}
+
 		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log))
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Path, err)
@@ -74,6 +84,30 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	// Longest prefix wins, so /api/users/admin beats /api/users beats /.
 	sort.SliceStable(g.routes, func(i, j int) bool { return len(g.routes[i].path) > len(g.routes[j].path) })
 	return g, nil
+}
+
+// securityFeatures must never be skipped: a route that configures one is
+// refused at startup rather than served without it.
+var securityFeatures = map[string]bool{"auth": true}
+
+// notImplemented lists the config blocks on rc that the gateway does not act
+// on yet. Each entry is removed as its feature lands.
+func notImplemented(rc config.Route) []string {
+	var out []string
+	add := func(configured bool, name string) {
+		if configured {
+			out = append(out, name)
+		}
+	}
+	add(rc.Auth != nil, "auth")
+	add(rc.RateLimit != nil, "rate_limit")
+	add(len(rc.Upstream.Targets) > 1, "load_balancing")
+	add(rc.Retry != nil, "retry")
+	add(rc.CircuitBreaker != nil, "circuit_breaker")
+	add(rc.HealthCheck != nil, "health_check")
+	add(rc.RequestTransform != nil, "request_transform")
+	add(rc.ResponseTransform != nil, "response_transform")
+	return out
 }
 
 // buildPipeline wraps the proxy in the stages this route configures. Stages
@@ -90,6 +124,17 @@ func buildPipeline(rc config.Route, terminal http.Handler) (http.Handler, error)
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := g.now()
+	id := newRequestID()
+	w.Header().Set("X-Request-ID", id)
+	r.Header.Set("X-Request-ID", id) // forwarded, so upstream logs can be joined to ours
+
+	rec := &recorder{ResponseWriter: w}
+	defer g.logRequest(rec, r, id, start)
+	g.serve(rec, r)
+}
+
+func (g *Gateway) serve(w *recorder, r *http.Request) {
 	defer func() {
 		// A bug in one request must not take down the gateway. (net/http
 		// would also recover, but it drops the connection with no response.)
@@ -98,6 +143,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				panic(v)
 			}
 			g.log.Error("panic serving request", "path", r.URL.Path, "panic", v)
+			if w.status != 0 {
+				// The response has started, so an error body would be appended
+				// to it under the wrong status. Drop the connection instead,
+				// so the client sees a broken response, not a wrong one.
+				panic(http.ErrAbortHandler)
+			}
 			respond.Error(w, http.StatusInternalServerError, "internal_error", "internal gateway error")
 		}
 	}()
@@ -107,7 +158,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isCanonical(r.URL) {
-		respond.Error(w, http.StatusBadRequest, "bad_request", "path must not contain '.', '..', '//', or encoded slashes")
+		respond.Error(w, http.StatusBadRequest, "bad_request", "path must not contain '.', '..', '//', encoded slashes, or double encoding")
 		return
 	}
 	rt := g.match(r.URL.Path)
@@ -115,6 +166,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond.Error(w, http.StatusNotFound, "not_found", "no route matches "+r.URL.Path)
 		return
 	}
+	w.route = rt.path
 	if !rt.methods[r.Method] {
 		w.Header().Set("Allow", rt.allow)
 		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method+" is not allowed on "+rt.path)
@@ -154,7 +206,9 @@ func isCanonical(u *url.URL) bool {
 	if !strings.HasPrefix(p, "/") || strings.Contains(p, "//") {
 		return false
 	}
-	if strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") || strings.Contains(p, "\\") {
+	// A '%' left after decoding (from %25) means a double-encoded path such
+	// as %252e%252e, which an upstream that decodes again would turn into "..".
+	if strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") || strings.ContainsAny(p, "\\%") {
 		return false
 	}
 	// path.Clean removes a trailing slash, which is legitimate, so compare

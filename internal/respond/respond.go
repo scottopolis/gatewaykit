@@ -17,6 +17,24 @@ func JSON(w http.ResponseWriter, status int, v any) {
 }
 
 // Error writes a gateway error, e.g. Error(w, 404, "not_found", "no route matches /x").
+// It also reports code to the access log as the request's outcome.
 func Error(w http.ResponseWriter, status int, code, message string) {
+	setOutcome(w, code)
 	JSON(w, status, map[string]string{"error": code, "message": message})
+}
+
+// setOutcome finds the access-log recorder, which may be wrapped by other
+// ResponseWriters, and tells it why the gateway answered this way.
+func setOutcome(w http.ResponseWriter, code string) {
+	for {
+		if s, ok := w.(interface{ SetOutcome(string) }); ok {
+			s.SetOutcome(code)
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
 }

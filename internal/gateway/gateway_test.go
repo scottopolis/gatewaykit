@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -164,6 +166,7 @@ func TestRouting_RejectsNonCanonicalPaths(t *testing.T) {
 		"/api/public%2F..%2Finternal",
 		"/api/public%2finternal",
 		"/api/%2e%2e/internal",
+		"/api/public/%252e%252e/internal", // double-encoded: decodes once to %2e%2e
 	} {
 		// Send the path exactly as written; Go's client would clean it.
 		resp, body := rawGet(t, gw.URL, p)
@@ -226,4 +229,106 @@ func FuzzRouting_NeverPanics(f *testing.F) {
 			t.Fatalf("%q matched %q off a segment boundary", p, rt.path)
 		}
 	})
+}
+
+func TestGateway_AccessLogOneLinePerRequestWithoutSecrets(t *testing.T) {
+	up := testutil.NewUpstream(t, "users")
+	cfg, err := config.Parse([]byte("routes:\n  - {path: /api/users, methods: [GET], upstream: {url: \"" + up.URL + "\"}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf syncBuffer
+	g, err := New(cfg, Options{Logger: slog.New(slog.NewJSONHandler(&buf, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/api/users/1", nil)
+	req.Header.Set("X-API-Key", "sk_secret_value")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	do(t, "DELETE", srv.URL+"/api/users")
+	do(t, "GET", srv.URL+"/nope")
+
+	if resp.Header.Get("X-Request-ID") == "" || up.Last(t).Header.Get("X-Request-ID") != resp.Header.Get("X-Request-ID") {
+		t.Error("the same X-Request-ID must go to the client and the upstream")
+	}
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["msg"] == "request" {
+			lines = append(lines, m)
+		}
+	}
+	want := []struct {
+		status  float64
+		outcome string
+		route   string
+	}{{200, "proxied", "/api/users"}, {405, "method_not_allowed", "/api/users"}, {404, "not_found", ""}}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d request log lines, want %d:\n%s", len(lines), len(want), buf.String())
+	}
+	for i, w := range want {
+		l := lines[i]
+		if l["status"] != w.status || l["outcome"] != w.outcome || l["route"] != w.route {
+			t.Errorf("line %d = %v, want status %v outcome %s route %q", i, l, w.status, w.outcome, w.route)
+		}
+	}
+	if strings.Contains(buf.String(), "sk_secret_value") {
+		t.Error("header values such as API keys must never be logged")
+	}
+}
+
+func TestGateway_PanicAfterResponseStartedAbortsConnection(t *testing.T) {
+	cfg, _ := config.Parse([]byte("routes:\n  - {path: /, methods: [GET], upstream: {url: \"http://u\"}}\n"))
+	g, err := New(cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.routes[0].handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(200)
+		io.WriteString(w, "partial")
+		panic("boom")
+	})
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+
+	// The client must see a broken response: either the connection drops
+	// before headers arrive (they may still be buffered) or mid-body.
+	resp, err := http.Get(srv.URL + "/x")
+	if err != nil {
+		return
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err == nil {
+		t.Fatalf("want a broken body, got complete %q", body)
+	}
+	if strings.Contains(string(body), "internal_error") {
+		t.Error("error JSON must not be appended to a started response")
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the logger and the test to share.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
