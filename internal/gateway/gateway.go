@@ -19,6 +19,7 @@ import (
 	"github.com/scottopolis/gatewaykit/internal/auth"
 	"github.com/scottopolis/gatewaykit/internal/config"
 	"github.com/scottopolis/gatewaykit/internal/proxy"
+	"github.com/scottopolis/gatewaykit/internal/ratelimit"
 	"github.com/scottopolis/gatewaykit/internal/respond"
 )
 
@@ -75,13 +76,14 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 			g.log.Warn("feature configured but not implemented", "route", rc.Path, "feature", feature)
 		}
 
-		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log))
+		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log), opts.Now)
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Path, err)
 		}
 		r.handler = h
 		g.routes = append(g.routes, r)
 	}
+	warnSharedUpstreams(cfg, g.log)
 	// Longest prefix wins, so /api/users/admin beats /api/users beats /.
 	sort.SliceStable(g.routes, func(i, j int) bool { return len(g.routes[i].path) > len(g.routes[j].path) })
 	return g, nil
@@ -100,7 +102,6 @@ func notImplemented(rc config.Route) []string {
 			out = append(out, name)
 		}
 	}
-	add(rc.RateLimit != nil, "rate_limit")
 	add(len(rc.Upstream.Targets) > 1, "load_balancing")
 	add(rc.Retry != nil, "retry")
 	add(rc.CircuitBreaker != nil, "circuit_breaker")
@@ -110,14 +111,45 @@ func notImplemented(rc config.Route) []string {
 	return out
 }
 
+// warnSharedUpstreams flags a route without auth that forwards to the same
+// upstream host as a route with auth. The gateway can only protect the paths
+// it routes; if the backend serves the protected resource under another
+// path too (for example via strip_prefix), the public route reaches it.
+func warnSharedUpstreams(cfg *config.Config, log *slog.Logger) {
+	protected := map[string]string{} // upstream host -> protected route path
+	for _, rc := range cfg.Routes {
+		if rc.Auth != nil {
+			for _, t := range rc.Upstream.Targets {
+				protected[t.Parsed.Host] = rc.Path
+			}
+		}
+	}
+	for _, rc := range cfg.Routes {
+		if rc.Auth != nil {
+			continue
+		}
+		for _, t := range rc.Upstream.Targets {
+			if p, ok := protected[t.Parsed.Host]; ok {
+				log.Warn("public route shares an upstream with a protected route; make sure the backend does not serve protected resources under the public path",
+					"route", rc.Path, "protected_route", p, "upstream", t.Parsed.Host)
+			}
+		}
+	}
+}
+
 // buildPipeline wraps the proxy in the stages this route configures. Stages
 // listed first run first on the request (and last on the response).
-func buildPipeline(rc config.Route, terminal http.Handler) (http.Handler, error) {
+func buildPipeline(rc config.Route, terminal http.Handler, now func() time.Time) (http.Handler, error) {
 	var stages []Middleware
 	// Auth runs first, so unauthenticated requests are rejected before they
 	// cost anything, including a real client's rate-limit quota.
 	if rc.Auth != nil {
 		stages = append(stages, auth.APIKey(*rc.Auth))
+	}
+	// Each route has its own limiter (and the global default is copied into
+	// each route by the config package), so routes never share a quota.
+	if rc.RateLimit != nil {
+		stages = append(stages, ratelimit.New(*rc.RateLimit, now).Middleware)
 	}
 
 	h := terminal

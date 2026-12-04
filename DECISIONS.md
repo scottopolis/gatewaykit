@@ -189,6 +189,43 @@ Test-driven: each feature lands with its tests in the same commit.
   client, malformed config fails at startup. Every break becomes a regression
   test.
 
+## Rate limiting
+
+- **One limiter per route**, state behind one mutex. With a limit of 10, 50
+  simultaneous requests let exactly 10 through (tested under `-race`; removing
+  the mutex lets 13 through and trips the race detector).
+- **Sliding window is a log of timestamps**, not the two-bucket approximation.
+  It is exact and easy to explain, and memory is bounded: at most `requests`
+  timestamps per client, because rejected requests are not recorded.
+- **Idle clients are swept** at most once per window, so IP churn cannot grow
+  memory without bound. A client idle for a whole window has nothing left to
+  count, so forgetting it is exact.
+- **429 with `Retry-After`** (seconds until a request would be allowed).
+- **The global default is copied per route**: each route gets its own quota,
+  rather than all routes sharing one bucket.
+- **Known limit:** per-IP uses the TCP peer. Behind a load balancer every
+  client shares the balancer's IP. The fix is a trusted-proxy list, which is
+  not in the schema; see "Production deployment" below.
+
+## Response to the production-readiness review (GPT-6.2 Astra)
+
+A third review asked what would block production. Status of each finding:
+
+| Finding | Status |
+| --- | --- |
+| Configured auth does nothing | Fixed: auth implemented; an unimplemented security feature stops startup. Tests assert zero upstream requests without a valid key, and the key never reaches the upstream. |
+| A public route can reach a protected backend resource | Mitigated: one decoding contract (decode once; reject `..`, `//`, encoded `/`, leftover `%`). New startup warning when a public route shares an upstream host with a protected one, since the gateway cannot know how the backend maps paths. |
+| A stalled upstream holds capacity forever | In progress: body-idle timeout (SSE exempt) and a per-route in-flight cap returning 503. |
+| An incomplete response looks successful | Fixed: the connection is aborted once headers are sent. |
+| Forged client identity | Fixed for `Forwarded`/`X-Forwarded-For`. Trusted-proxy support is deferred (not in the schema). |
+| Retries can duplicate writes | Designed in: POST and PATCH are retried only when the request was never sent, never after a timeout or an error status, even though the example config lists POST on a retrying route. Tested with commit-then-disconnect. |
+
+## Production deployment
+
+The listener serves plain HTTP. Before real API keys are sent, terminate TLS
+at a trusted ingress, keep upstreams unreachable except through the gateway,
+and replace the example keys.
+
 ## Bugs our own checks caught
 
 - **Fuzzing found an auth-bypass precursor.** On its first run,
@@ -246,9 +283,9 @@ code and checked each other.
 
 Done, with tests: config loading and validation, `/health`, routing with
 404/405/400, hand-written proxying (timeouts, `strip_prefix`, SSE), access
-log, fail-closed startup, API key auth.
+log, fail-closed startup, API key auth, rate limiting.
 
-In progress: rate limiting. Then load balancing, retry and circuit breaker
+In progress: load balancing, retry and circuit breaker
 (the per-attempt loop), header transforms.
 
 Not implemented yet (logged as a warning at startup when configured): see the
