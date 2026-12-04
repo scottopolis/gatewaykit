@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -244,7 +246,7 @@ func (r *Route) normalize(v *validator, where string, g *Gateway) {
 		if !oneOf(rt.Backoff, "fixed", "exponential") {
 			v.add(where+".retry.backoff", "must be \"fixed\" or \"exponential\", got %q", rt.Backoff)
 		}
-		if len(rt.On) == 0 {
+		if rt.On == nil { // omitted: default; an explicit [] means "retry no statuses"
 			rt.On = []int{502, 503, 504}
 		}
 		for _, code := range rt.On {
@@ -273,8 +275,15 @@ func (r *Route) normalize(v *validator, where string, g *Gateway) {
 		if a.Type != "api_key" {
 			v.add(where+".auth.type", "unsupported auth type %q (supported: \"api_key\")", a.Type)
 		}
-		if strings.TrimSpace(a.Header) == "" {
+		switch {
+		case strings.TrimSpace(a.Header) == "":
 			v.add(where+".auth.header", "is required")
+		case !headerName.MatchString(a.Header):
+			v.add(where+".auth.header", "%q is not a valid HTTP header name", a.Header)
+		case reservedHeaders[http.CanonicalHeaderKey(a.Header)]:
+			// The gateway sets or strips these itself, so a key there could
+			// never arrive intact.
+			v.add(where+".auth.header", "%q is set by the gateway and cannot carry an API key", a.Header)
 		}
 		if len(a.Keys) == 0 {
 			v.add(where+".auth.keys", "at least one key is required")
@@ -365,6 +374,17 @@ func normalizeRateLimit(v *validator, where string, rl *RateLimit) {
 	if !oneOf(rl.Per, "ip", "global") {
 		v.add(where+".per", "must be \"ip\" or \"global\", got %q", rl.Per)
 	}
+}
+
+// headerName is an HTTP field name (RFC 9110 token).
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// reservedHeaders are set or removed by the gateway on every request.
+var reservedHeaders = map[string]bool{
+	"X-Request-Id": true, "X-Forwarded-For": true, "X-Forwarded-Host": true,
+	"X-Forwarded-Proto": true, "Forwarded": true, "Connection": true,
+	"Keep-Alive": true, "Proxy-Authorization": true, "Te": true,
+	"Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "Host": true,
 }
 
 func oneOf(s string, options ...string) bool {

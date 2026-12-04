@@ -105,3 +105,40 @@ func TestBreaker_RollingWindow(t *testing.T) {
 	}
 	assertOpen(t, request(t, "GET", gw.URL, ""), 3)
 }
+
+// Review finding: a healthy SSE stream as the half-open trial must close the
+// breaker when its headers arrive, not when the stream ends.
+func TestBreaker_HealthySSETrialClosesBreakerImmediately(t *testing.T) {
+	up := testutil.NewUpstream(t, "u")
+	up.Handle(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
+	gw := newProxy(t, `{path: /, methods: [GET], upstream: {url: "$UPSTREAM"}, circuit_breaker: {threshold: 1, window: 10s, cooldown: 5s}}`, up.URL)
+	var ms atomic.Int64
+	gw.Config.Handler.(*Proxy).breaker.now = func() time.Time { return time.UnixMilli(ms.Load()) }
+
+	request(t, "GET", gw.URL, "").Body.Close() // one failure opens it
+	assertOpen(t, request(t, "GET", gw.URL, ""), 5)
+
+	ms.Store(5000) // cooldown over; the next request is the trial
+	up.Handle(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done() // stays open until the client leaves
+			return
+		}
+		io.WriteString(w, "ok")
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", gw.URL+"/events", nil)
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil || stream.StatusCode != 200 {
+		t.Fatalf("trial stream: %v %v", stream, err)
+	}
+	defer stream.Body.Close()
+
+	if resp := request(t, "GET", gw.URL+"/other", ""); resp.StatusCode != 200 {
+		t.Fatalf("while the healthy trial stream is open, got %d; breaker should be closed", resp.StatusCode)
+	}
+}

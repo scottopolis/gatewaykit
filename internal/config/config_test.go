@@ -128,6 +128,8 @@ func TestConfig_RejectsInvalidConfig(t *testing.T) {
 		{"unknown auth type", route("    auth: {type: jwt, header: A, keys: [k]}\n"), "unsupported auth type \"jwt\""},
 		{"auth without keys", route("    auth: {type: api_key, header: A, keys: []}\n"), "at least one key"},
 		{"auth with empty key", route("    auth: {type: api_key, header: A, keys: [\"\"]}\n"), "must not be empty"},
+		{"auth header not a token", route("    auth: {type: api_key, header: \"X Key\", keys: [k]}\n"), "not a valid HTTP header name"},
+		{"auth header set by gateway", route("    auth: {type: api_key, header: x-request-id, keys: [k]}\n"), "set by the gateway"},
 		{"retry zero attempts", route("    retry: {attempts: 0}\n"), "attempts"},
 		{"retry on success status", route("    retry: {attempts: 2, on: [200]}\n"), "not an error status"},
 		{"breaker without cooldown", route("    circuit_breaker: {threshold: 5, window: 60s}\n"), "cooldown: is required"},
@@ -139,6 +141,19 @@ func TestConfig_RejectsInvalidConfig(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestConfig_ExplicitEmptyRetryOnMeansNoStatuses(t *testing.T) {
+	cfg, err := Parse([]byte("routes:\n  - {path: /a, methods: [GET], upstream: {url: \"http://u\"}, retry: {attempts: 3, on: []}}\n  - {path: /b, methods: [GET], upstream: {url: \"http://u\"}, retry: {attempts: 3}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if on := cfg.Routes[0].Retry.On; len(on) != 0 {
+		t.Errorf("explicit on: [] became %v", on)
+	}
+	if on := cfg.Routes[1].Retry.On; len(on) != 3 {
+		t.Errorf("omitted on should default to 502,503,504, got %v", on)
 	}
 }
 

@@ -156,8 +156,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		// A stream can stay open for hours, so its healthy headers are the
+		// breaker's verdict; waiting for the stream to end would leave a
+		// half-open breaker rejecting everyone else until then.
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		stream := mediaType == "text/event-stream"
+		if !failed && stream {
+			p.breaker.finish(epoch, false)
+		}
 		err = p.writeResponse(w, resp, cancel)
-		if !failed {
+		if !failed && !stream {
 			if r.Context().Err() != nil {
 				p.breaker.abandon(epoch)
 			} else {

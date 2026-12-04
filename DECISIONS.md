@@ -239,6 +239,33 @@ A third review asked what would block production. Status of each finding:
 | Forged client identity | Fixed for `Forwarded`/`X-Forwarded-For`. Trusted-proxy support is deferred (not in the schema). |
 | Retries can duplicate writes | Fixed: POST and PATCH are retried only when the request was never sent, never after a timeout or an error status, even though the example config lists POST on a retrying route. Tested with commit-then-disconnect. |
 
+## Core-features review (GPT-6.2 Astra), at 509a843
+
+Fixed, each with a test that fails without the fix:
+
+- **A healthy SSE stream as the half-open trial kept the breaker half-open**
+  for as long as the stream stayed open, so every other request got 503. The
+  breaker now records success when a stream's headers arrive.
+- **`retry.on: []` silently turned into the default `[502, 503, 504]`.** An
+  explicit empty list now means "retry no statuses"; only an omitted list
+  gets the default.
+- **`auth.header` accepted invalid names and headers the gateway itself sets**
+  (e.g. `X-Request-ID`, overwritten before auth, so no key could ever pass).
+  Both are now config errors.
+
+Known limits, not fixed in the time box:
+
+- Go's pooled transport can itself resend a bodyless POST/PATCH that carries
+  an `Idempotency-Key` header if a reused connection drops before the
+  response. The fix is a dedicated non-reusing transport for writes.
+- Retry buffering reads the request body before the upstream timer starts, so
+  a client that stalls its upload holds a slot (bounded by the server's
+  connection timeouts, not by a body deadline). The fix is a read deadline
+  while buffering, returning 408.
+- Hop-by-hop header cleanup runs after request transforms, so a transform
+  that adds a hop-by-hop header (e.g. `Connection`) has it removed. Rejecting
+  such names at config load would make this explicit.
+
 ## Production deployment
 
 The listener serves plain HTTP. Before real API keys are sent, terminate TLS
