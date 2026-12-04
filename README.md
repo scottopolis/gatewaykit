@@ -1,94 +1,145 @@
 # GatewayKit
 
 A lightweight, config-driven API gateway in Go. It reads a YAML config and
-routes, authenticates, rate-limits, and proxies requests to upstream services.
-The forwarding is written by hand on `net/http`; no proxy libraries are used.
+routes, authenticates, rate-limits, transforms, retries, load-balances, and
+circuit-breaks requests to upstream services. The forwarding is written by hand
+on `net/http`; no reverse-proxy or gateway libraries are used.
 
-Design decisions, trade-offs, and what's next are in [DECISIONS.md](DECISIONS.md).
+Design decisions, trade-offs, review findings, and what's next are in
+[DECISIONS.md](DECISIONS.md).
 
-## Prerequisites
+## Setup
 
-- Go 1.25 or newer. The only dependency is `gopkg.in/yaml.v3`, which `go` downloads.
-- `make` (optional; each target is one `go` command).
+Prerequisites:
+
+- **Go 1.25 or newer** ([go.dev/dl](https://go.dev/dl/)). The only dependency is
+  `gopkg.in/yaml.v3`, which Go downloads on first build.
+- `make` (optional; every target is one `go` command, shown below).
+- `curl` and `jq` for the demo commands.
+
+```sh
+git clone https://github.com/scottopolis/gatewaykit
+cd gatewaykit
+make build          # or: go build -o bin/ ./cmd/...
+```
 
 ## Run
 
-```sh
-make mock                          # mock upstreams on ports 3001-3006 (separate terminal)
-make run                           # gateway on :8080 with gateway.yaml
-```
-
-The config path can be given three ways:
+In one terminal, start the mock upstream services (ports 3001-3006, one per
+service in `gateway.yaml`):
 
 ```sh
-go run ./cmd/gateway -config gateway.yaml
-go run ./cmd/gateway gateway.yaml
-GATEWAY_CONFIG=gateway.yaml go run ./cmd/gateway
+make mock           # or: ./bin/mockupstream -ports 3001,3002,3003,3004,3005,3006
 ```
 
-An invalid config stops startup with every problem listed. Configured features
-that are not implemented yet are logged as warnings at startup. Each request
-gets one JSON access-log line on stderr.
+In another, start the gateway on :8080:
+
+```sh
+make run            # or: ./bin/gateway gateway.yaml
+```
+
+The config path can be given three ways: `-config gateway.yaml`, a positional
+`gateway.yaml`, or `GATEWAY_CONFIG=gateway.yaml`. An invalid config stops
+startup with every problem listed. Configured features that are not
+implemented are logged as warnings at startup. Each request gets one JSON
+access-log line on stderr, and every response has an `X-Request-ID`.
+
+Each mock service echoes back the method, path, query, headers, and body it
+received, so the responses below show what the upstream actually saw. It also
+serves `/healthz`, `.../slow?ms=N`, `.../flaky` (503, 503, then 200),
+`.../status/<code>`, and `.../sse`.
 
 ## Try it
 
+Restart the gateway between sections if you want clean rate-limit and breaker
+state.
+
 ```sh
-curl -s localhost:8080/health                                          # 200 {"status":"healthy",...}
-curl -s localhost:8080/api/users/1                                     # proxied to :3001
-curl -s localhost:8080/api/products/123                                # strip_prefix: upstream sees /123
-curl -s -X DELETE localhost:8080/api/users                             # 405, with an Allow header
-curl -s localhost:8080/nope                                            # 404
-curl -s localhost:8080/api/internal/x                                  # 401: no key
-curl -s -H 'X-API-Key: wrong' localhost:8080/api/internal/x            # 403
-curl -s -H 'X-API-Key: sk_live_abc123' localhost:8080/api/internal/x   # 200; upstream never sees the key
-for i in $(seq 12); do curl -s -o /dev/null -w '%{http_code} ' localhost:8080/api/orders; done   # 10 x 200, then 429 429
+# Health, routing, methods
+curl -s localhost:8080/health                       # 200 {"status":"healthy","uptime_seconds":N}
+curl -s localhost:8080/nope                         # 404 {"error":"not_found",...}
+curl -s -X POST localhost:8080/api/products/1       # 405, with "Allow: GET"
+
+# Proxying and strip_prefix (the echo shows the path the upstream received)
+curl -s 'localhost:8080/api/users/7?x=1' | jq '{upstream, path, query}'   # path /api/users/7
+curl -s localhost:8080/api/products/123 | jq .path                        # "/123"
+
+# Weighted round robin, 3:1 between :3003 and :3004
+for i in $(seq 8); do curl -s localhost:8080/api/products/x | jq -r .upstream; done
+
+# API key auth on /api/internal
+curl -s localhost:8080/api/internal/x                                   # 401
+curl -s -H 'X-API-Key: wrong' localhost:8080/api/internal/x             # 403
+curl -s -H 'X-API-Key: sk_live_abc123' localhost:8080/api/internal/x | jq '.headers["X-Api-Key"]'   # null: key not forwarded
+
+# Path tricks are rejected rather than routed
+curl -s --path-as-is localhost:8080/api/users/../internal/x             # 400
+
+# Header transforms on /api/legacy (request: added/removed; response: Server removed)
+curl -s -i -H 'X-Debug: 1' localhost:8080/api/legacy/v1/data
+
+# Retry: /flaky fails twice, the gateway retries with 1s then 2s backoff, client gets 200
+curl -s -w ' %{http_code}\n' localhost:8080/api/orders/flaky
+
+# Rate limit: /api/orders allows 10 per 10s per IP
+for i in $(seq 12); do curl -s -o /dev/null -w '%{http_code} ' localhost:8080/api/orders; done; echo
+curl -s -i localhost:8080/api/orders | grep -i retry-after
+
+# Circuit breaker on /api/internal: 5 failures, then 503 without calling the upstream
+for i in $(seq 5); do curl -s -o /dev/null -H 'X-API-Key: sk_live_abc123' localhost:8080/api/internal/status/503; done
+curl -s -H 'X-API-Key: sk_live_abc123' localhost:8080/api/internal/ok   # {"error": "service_unavailable", "retry_after": 30}
+
+# Streaming (SSE): events arrive one at a time
+curl -sN localhost:8080/api/users/sse
 ```
 
-To see 502, stop the mock upstreams. `GET /api/users/slow?ms=40000` shows the
-504 path (the route's timeout is the global 30s).
+To see 502, stop the mock upstreams. `curl localhost:8080/api/products/slow?ms=15000`
+returns 504 after the route's 10s timeout.
 
 ## Test
 
 ```sh
-make test      # go test -race -count=1 ./...   (the whole suite, self-contained)
-make fuzz      # runs the fuzz tests briefly
+make test           # go test -race -count=1 ./...
+make fuzz           # runs the fuzz tests for 20s each
 ```
 
-Tests start real HTTP servers in-process: a scriptable fake upstream
-(`internal/testutil`) records exactly what it received, and an injectable clock
-makes window and cooldown tests run instantly. They run against the example
-`gateway.yaml` and a second config with different routes (`examples/alternate.yaml`).
+The suite is self-contained: tests start real HTTP servers in-process, with a
+scriptable fake upstream (`internal/testutil`) that records exactly what it
+received, and an injectable clock so window and cooldown tests run instantly.
+They run against the example `gateway.yaml` and a second config with different
+routes and values (`examples/alternate.yaml`). Everything runs under the race
+detector, including 50 concurrent requests against a rate limit.
 
 `make dashboard` starts a dev dashboard on :8090 that runs the suite and maps
 test names to features. It is a development aid, not part of the gateway.
 
 ## Features
 
-- [x] Config loading, validation (unknown fields rejected), defaults from `global_*`
+- [x] Config loading and validation (unknown fields rejected, all errors listed), defaults from `global_*`
 - [x] `GET /health` with uptime, always available
 - [x] Routing: longest prefix on segment boundaries, 404, 405 with `Allow`
 - [x] Rejects ambiguous paths (`..`, `//`, encoded `/`, double encoding) with 400
-- [x] Hand-written proxying with streaming (SSE works), hop-by-hop header handling, `X-Forwarded-For`
+- [x] Hand-written proxying with streaming (SSE), hop-by-hop header handling, `X-Forwarded-For`
 - [x] `strip_prefix`
-- [x] Upstream timeout (`global_timeout`, `upstream.timeout`): 504; unreachable: 502
-- [x] Auth: `api_key` (401 missing, 403 wrong, key stripped before forwarding)
+- [x] Upstream timeout (`global_timeout`, `upstream.timeout`): 504; unreachable upstream: 502
+- [x] Auth: `api_key` (401 missing, 403 wrong, constant-time compare, key never forwarded)
 - [x] Rate limiting: `fixed_window`, `sliding_window`, `per: ip | global`, 429 + `Retry-After`
 - [x] Load balancing: `round_robin`, `weighted_round_robin` (smooth: 3:1 gives A,A,B,A)
-- [x] Retry with fixed / exponential backoff (POST/PATCH only when the request was never sent)
-- [x] Circuit breaker, 503 with `retry_after`, half-open trial after cooldown
-- [x] Stall protection: body-idle timeout (SSE exempt) and a per-route in-flight cap (503)
-- [x] Header transforms (request / response), with `$request_time`, `$response_time`, `$route_path`
-- [ ] Body transforms (mapping, envelope)
-- [ ] Active health checks
+- [x] Retry with `fixed` / `exponential` backoff (POST/PATCH only when the request was never sent)
+- [x] Circuit breaker: 503 with `retry_after`, one trial request after the cooldown
+- [x] Stall protection: body-idle timeout (SSE exempt), upload deadline, per-route in-flight cap
+- [x] Header transforms (request and response), with `$request_time`, `$response_time`, `$route_path`
+- [ ] Body transforms (`mapping`, `envelope`): parsed, logged as not implemented
+- [ ] Active health checks (`health_check`): parsed, logged as not implemented
 
-Unimplemented blocks are parsed and logged as warnings; they never stop a valid
-config from loading. The one exception is auth: a security feature that is
-configured but not implemented stops startup rather than serving unprotected.
+Unimplemented blocks never stop a valid config from loading. The exception is
+auth: a security feature that is configured but not implemented stops startup
+instead of serving the route unprotected.
 
 ## Layout
 
 ```text
-cmd/gateway         entry point
+cmd/gateway         entry point: config, server, graceful shutdown
 cmd/mockupstream    mock upstream services for manual testing
 cmd/dashboard       dev dashboard (test status, feature completion)
 internal/config     parse, validate, apply defaults

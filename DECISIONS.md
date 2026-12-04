@@ -45,7 +45,9 @@ cmd/dashboard       dev dashboard: live test status and feature completion
 internal/config     parse YAML, validate, apply global defaults, parse durations
 internal/gateway    /health, route matching, 404/405, access log, builds each route's chain
 internal/auth       api_key middleware
-internal/proxy      forwarding to upstreams (and later: balancing, retry, breaker)
+internal/proxy      forwarding, load balancing, retry, circuit breaker, stall protection
+internal/ratelimit  fixed and sliding window rate limiting
+internal/transform  request and response header transforms
 internal/respond    the one JSON error format
 internal/testutil   scriptable fake upstream used by the tests
 ```
@@ -201,7 +203,7 @@ Test-driven: each feature lands with its tests in the same commit.
      body mapping: the gateway must never panic.
 - **Test names map to features** (`TestAuth_...`, `TestRateLimit_...`), which the
   dashboard uses to show each feature's real status.
-- **Adversarial agent.** Once auth and rate limiting land, a separate AI agent
+- **Adversarial agent.** After auth and rate limiting landed, a separate AI agent
   attacks the running gateway as a black box against written invariants: auth
   cannot be bypassed by path tricks, keys never reach upstreams, limits hold
   under concurrency, panics become 500s, slow or dead upstreams never hang the
@@ -345,7 +347,18 @@ code and checked each other.
     holes, and found the correctness issues listed under "Bugs our own checks
     caught".
 
-  Later reviews run on GPT-6.2 Astra.
+  Later reviews ran on GPT-6.2 Astra: one asking what would block
+  production, one on the core features, and one on the fixes themselves,
+  which caught a regression the fixes introduced (see below). Each review
+  went to an existing thread that already knew the code.
+- **Parallel feature work.** While the main thread built rate limiting,
+  header transforms, and the README, a parallel thread built the per-attempt
+  loop in `internal/proxy` (balancing, retry, breaker, stall protection) as
+  four commits. They were cherry-picked onto `main`, each commit checked out
+  and tested on its own, with one conflict resolved in `gateway.go`.
+- **A black-box attack subagent** ran the real binary and found an API key
+  leaking to public routes and a stalled upload hanging forever. Both were
+  fixed with regression tests.
 - **Parallel fixes with file ownership.** The review's findings were split: a
   parallel thread (GPT-6.2 Astra) fixed `internal/config`, `internal/proxy`, and
   the dashboard, while the main thread built logging and auth in
