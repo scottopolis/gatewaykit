@@ -117,6 +117,20 @@ code and checked each other.
   regression tests.
 - **An end-to-end proof** with a control run, described in the summary.
 
+## Partially implemented features
+
+- **Body transforms** (`request_transform.body.mapping`,
+  `response_transform.body.envelope`): the config is parsed and validated, and
+  the gateway logs "configured but not implemented" at startup. Requests pass
+  through with their bodies unchanged. Header transforms on the same routes
+  work.
+- **Active health checks** (`health_check`): parsed and validated, logged as
+  not implemented. Load balancing works, but it does not skip unhealthy
+  targets: a request sent to a dead target gets 502 (retried if the route
+  configures retry).
+- **Stall protection:** the upload deadline is a total cap, not an idle
+  timer, so a slow but steady large upload on a retry route gets 408.
+
 ## Known limits
 
 - Behind a load balancer, every client shares the balancer's IP, so per-IP
