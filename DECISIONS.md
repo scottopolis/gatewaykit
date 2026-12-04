@@ -308,6 +308,41 @@ The listener serves plain HTTP. Before real API keys are sent, terminate TLS
 at a trusted ingress, keep upstreams unreachable except through the gateway,
 and replace the example keys.
 
+## End-to-end proof against the real binary
+
+Separate from the test suite, a parallel agent ran the built gateway with the
+brief's `gateway.yaml`, the mock upstreams, and a second config with
+different paths, ports, header names, and strategies. Each check judged both
+what the client received and what the upstream actually saw: the mock's echo,
+the gateway's access log, and a packet capture of gateway-to-upstream traffic.
+
+As a control, the identical script ran against the foundation commit
+(`3146c8d`, before auth, rate limiting, balancing, retry, and the breaker).
+
+- **Main (`58f4670`): 22 of 22 checks passed. Foundation: 9 passed, 13 failed,**
+  exactly the features it lacks. A harness that passed on both would prove
+  nothing.
+- Auth: on main, 401 without a key and 403 with a wrong key, and the upstream
+  never receives the key, even when it is sent to a public route. On the
+  foundation, a wrong key got 200 and the upstream received it.
+- 50 concurrent requests at `/api/orders` with 9 requests left in the window:
+  `{"200": 9, "429": 41}`, with 9 calls on the wire. The foundation let all 50
+  through.
+- The breaker: after 5 upstream failures, a healthy path got
+  `503 {"error": "service_unavailable", "retry_after": 30}` with no upstream
+  call. The foundation proxied it.
+- Retry: the wire shows three `GET /api/orders/flaky` (503, 503, 200), and the
+  client got 200 after 3.0s (1s + 2s backoff). The foundation made one call.
+- Weighted balancing was A,A,B,A twice; SSE events arrived at 0.0s, 0.5s, and
+  1.0s; a 1s timeout gave 504 at 1.002s; 83 responses had 83 access-log lines.
+
+Not proven this way: body transforms and active health checks (not built),
+and production behavior. Two later commits (`4bfe357`: shared auth headers and
+the upload deadline) came after this run. They are covered by regression
+tests and by running every README curl command against the real binary, not
+by a rerun of this harness. The proof script needs root for packet capture
+and fixed ports, so it is not committed as a `make` target.
+
 ## Bugs our own checks caught
 
 - **Fuzzing found an auth-bypass precursor.** On its first run,
