@@ -24,6 +24,7 @@ type Proxy struct {
 	routePath   string
 	stripPrefix bool
 	balancer    *balancer
+	breaker     *breaker
 	retry       *config.Retry
 	wait        func(context.Context, time.Duration) bool
 	timeout     time.Duration
@@ -33,8 +34,13 @@ type Proxy struct {
 
 // New builds the proxy for a route. The transport is shared across routes so
 // upstream connections are pooled and reused.
-func New(route config.Route, transport http.RoundTripper, log *slog.Logger) *Proxy {
+func New(route config.Route, transport http.RoundTripper, log *slog.Logger, now func() time.Time) *Proxy {
+	var b *breaker
+	if route.CircuitBreaker != nil {
+		b = &breaker{config: *route.CircuitBreaker, now: now}
+	}
 	return &Proxy{
+		breaker:     b,
 		routePath:   route.Path,
 		stripPrefix: route.StripPrefix,
 		balancer:    newBalancer(route.Upstream),
@@ -65,10 +71,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delay = p.retry.InitialDelay.Duration
 	}
 	for attempt := 0; attempt < attempts && r.Context().Err() == nil; attempt++ {
+		epoch, allowed := p.breaker.admit(w)
+		if !allowed {
+			return
+		}
 		if attempt == 0 && p.retry != nil && r.ContentLength != 0 {
 			var err error
 			replay, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
 			if err != nil {
+				p.breaker.abandon(epoch)
 				var tooLarge *http.MaxBytesError
 				if errors.As(err, &tooLarge) {
 					respond.Error(w, 413, "payload_too_large", "retryable request body exceeds 10 MiB")
@@ -90,16 +101,26 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = context.DeadlineExceeded
 		}
 		if r.Context().Err() != nil {
+			p.breaker.abandon(epoch)
 			cancel()
 			if resp != nil {
 				resp.Body.Close()
 			}
 			return
 		}
-		if attempt+1 < attempts && shouldRetry(r.Method, p.retry.On, resp, err) {
+		failed := err != nil || (resp.StatusCode >= 500 && resp.StatusCode < 600)
+		retrying := attempt+1 < attempts && shouldRetry(r.Method, p.retry.On, resp, err)
+		breakerOpen := false
+		if failed || retrying {
+			breakerOpen = p.breaker.finish(epoch, failed)
+		}
+		if retrying {
 			cancel()
 			if resp != nil {
 				resp.Body.Close()
+			}
+			if breakerOpen {
+				continue
 			}
 			if !p.wait(r.Context(), delay) {
 				return
@@ -123,20 +144,27 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		p.writeResponse(w, r, resp)
+		err = p.writeResponse(w, resp)
+		if !failed {
+			if r.Context().Err() != nil {
+				p.breaker.abandon(epoch)
+			} else {
+				p.breaker.finish(epoch, err != nil)
+			}
+		}
+		if err != nil && r.Context().Err() == nil {
+			p.log.Warn("response stream interrupted", "route", p.routePath, "err", err)
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 }
 
-func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
+func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) error {
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_ = http.NewResponseController(w).Flush()
-	if err := stream(w, resp.Body); err != nil && r.Context().Err() == nil {
-		// Headers are already sent. Abort so the client cannot mistake a partial body for EOF.
-		p.log.Warn("response stream interrupted", "route", p.routePath, "err", err)
-		panic(http.ErrAbortHandler)
-	}
+	return stream(w, resp.Body)
 }
 
 // outboundRequest builds the request sent upstream: target URL, rewritten

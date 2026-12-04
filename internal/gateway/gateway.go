@@ -77,7 +77,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 			g.log.Warn("feature configured but not implemented", "route", rc.Path, "feature", feature)
 		}
 
-		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log), opts.Now)
+		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log, g.now), opts.Now)
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Path, err)
 		}
@@ -103,7 +103,6 @@ func notImplemented(rc config.Route) []string {
 			out = append(out, name)
 		}
 	}
-	add(rc.CircuitBreaker != nil, "circuit_breaker")
 	add(rc.HealthCheck != nil, "health_check")
 	add(rc.RequestTransform != nil && rc.RequestTransform.Body != nil, "request_transform.body")
 	add(rc.ResponseTransform != nil && rc.ResponseTransform.Body != nil, "response_transform.body")

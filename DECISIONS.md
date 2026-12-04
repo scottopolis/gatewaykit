@@ -148,7 +148,10 @@ The brief says ambiguities are intentional. Our calls:
   or connection failure. POST and PATCH replay only on a non-timeout dial error:
   a dropped connection after a write does not prove the upstream rolled it back.
 - **Circuit breaker failures** are 5xx responses, timeouts, and connection
-  errors. After the cooldown, one trial request is let through (half-open).
+  errors. Each upstream attempt counts against its route's rolling window;
+  successes do not erase recent failures. Open routes report cooldown seconds
+  rounded up. At expiry exactly one trial runs (other callers see zero seconds
+  remaining). A failed trial restarts cooldown; an abandoned trial can be replaced.
 - **Body transforms** apply only to JSON bodies; anything else passes through
   unchanged. Streams (`text/event-stream`) are never buffered or transformed.
 - **`$request_time` / `$response_time`** are RFC 3339 timestamps (UTC).

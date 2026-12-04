@@ -24,7 +24,7 @@ func newProxy(t *testing.T, routeYAML, upstreamURL string) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := New(cfg.Routes[0], NewTransport(), slog.New(slog.DiscardHandler))
+	p := New(cfg.Routes[0], NewTransport(), slog.New(slog.DiscardHandler), time.Now)
 	srv := httptest.NewServer(p)
 	t.Cleanup(srv.Close)
 	return srv
