@@ -68,6 +68,47 @@ func NewTransport() *http.Transport {
 	return t
 }
 
+// State is what this route's proxy is doing right now, for the admin page.
+type State struct {
+	Breaker         string // "closed", "open", "half_open", or "" if not configured
+	CooldownSeconds int    // while the breaker is open
+	InFlight        int
+	InFlightLimit   int
+}
+
+// State reads the live counters. Safe to call while requests are in flight.
+func (p *Proxy) State() State {
+	breaker, cooldown := p.breaker.report()
+	return State{
+		Breaker:         breaker,
+		CooldownSeconds: cooldown,
+		InFlight:        len(p.slots),
+		InFlightLimit:   cap(p.slots),
+	}
+}
+
+// upstreamReporter is implemented by the gateway's access-log recorder. The
+// proxy tells it which target it used, so the log and the admin page can show
+// where a request went without the proxy knowing about either.
+type upstreamReporter interface {
+	SetUpstream(host string, attempt int)
+}
+
+// reportUpstream finds the recorder, which other ResponseWriters may wrap.
+func reportUpstream(w http.ResponseWriter, host string, attempt int) {
+	for {
+		if r, ok := w.(upstreamReporter); ok {
+			r.SetUpstream(host, attempt)
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case p.slots <- struct{}{}:
@@ -118,6 +159,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		target := p.balancer.pick()
+		reportUpstream(w, target.Host, attempt+1)
 		ctx, cancel := context.WithCancel(r.Context())
 		out := p.outboundRequest(ctx, r, target)
 		if replay != nil {

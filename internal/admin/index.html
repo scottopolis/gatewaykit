@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GatewayKit admin</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #2a2f3a; --text: #e6e8ee; --muted: #8b93a7;
+    --ok: #2fbf71; --warn: #e0a33e; --bad: #ef5350; --idle: #4a5163; --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 12px; }
+  main { display: grid; gap: 16px; padding: 16px 24px; max-width: 1400px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+  .muted { color: var(--muted); }
+  .stats { display: flex; gap: 12px; flex-wrap: wrap; }
+  .stat { flex: 1; min-width: 110px; background: #11141a; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .stat b { display: block; font-size: 24px; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+  .pill { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 10px; font-weight: 600; white-space: nowrap; }
+  .pill.closed { background: rgba(47,191,113,.15); color: var(--ok); }
+  .pill.half_open { background: rgba(224,163,62,.15); color: var(--warn); }
+  .pill.open { background: rgba(239,83,80,.15); color: var(--bad); }
+  .pill.none { background: rgba(139,147,167,.12); color: var(--muted); }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 7px; margin: 1px 3px 1px 0; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); background: #11141a; }
+  .s2xx { color: var(--ok); } .s4xx { color: var(--warn); } .s5xx { color: var(--bad); } .zero { color: var(--idle); }
+  .log { max-height: 460px; overflow: auto; }
+  .log td { border-bottom: 1px solid #1f2430; padding: 5px 8px; }
+  button { background: var(--accent); color: #0b1220; border: 0; border-radius: 6px; padding: 7px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  button.quiet { background: #232838; color: var(--text); }
+  button:disabled { opacity: .5; cursor: default; }
+  .demos { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .demos .muted { flex-basis: 100%; margin-bottom: 2px; }
+  .targets { margin: 4px 0 0; padding: 0; list-style: none; }
+  .targets li { font: 12px ui-monospace, Menlo, monospace; color: var(--muted); white-space: nowrap; }
+  td.live { white-space: nowrap; }
+  td.route { white-space: nowrap; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: var(--idle); }
+  .dot.live { background: var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>GatewayKit</h1>
+  <span class="muted"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
+  <span class="muted">config <code id="config">–</code></span>
+  <span class="muted">gateway <code id="gateway">–</code></span>
+  <span class="muted">up <span id="uptime">–</span>s · <span id="total">–</span> requests</span>
+</header>
+<main>
+  <section id="demo-section" hidden>
+    <h2>Demo traffic</h2>
+    <div class="demos">
+      <span class="muted">Each button sends real requests through <code id="gw-url">–</code>, built from this config. Watch the counters, the breaker, and the log below.</span>
+      <span id="demo-buttons"></span>
+      <span class="muted" id="demo-result"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Routes from the active config</h2>
+    <table id="routes"></table>
+  </section>
+
+  <section>
+    <h2>Last <span id="recent-n">50</span> requests (newest first)</h2>
+    <div class="log"><table id="log"></table></div>
+  </section>
+</main>
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const num = (n, cls) => `<td class="n ${n ? (cls || "") : "zero"}">${n || 0}</td>`;
+
+let pending = false;
+async function sendDemo(d, button) {
+  if (pending) return;
+  pending = true;
+  button.disabled = true;
+  const result = document.getElementById("demo-result");
+  result.textContent = "sending\u2026";
+  try {
+    const body = { path: d.path, method: d.method, count: d.count };
+    // A protected route needs a key; the page does not know one, so it asks
+    // and keeps it only for this tab.
+    if (d.auth_header) {
+      const key = sessionStorage.getItem("key") || prompt(`API key for ${d.auth_header}:`) || "";
+      sessionStorage.setItem("key", key);
+      body.key = key;
+    }
+    const r = await fetch("api/send", { method: "POST", body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) { result.textContent = j.message || "failed"; return; }
+    const counts = {};
+    for (const s of j.statuses) counts[s] = (counts[s] || 0) + 1;
+    result.textContent = Object.entries(counts)
+      .map(([s, n]) => `${n} \u00d7 ${s === "0" ? "no answer" : s}`).join("   ");
+  } catch (e) {
+    result.textContent = "failed: " + e;
+  } finally {
+    pending = false;
+    button.disabled = false;
+    refresh();
+  }
+}
+
+function renderDemos(r) {
+  const section = document.getElementById("demo-section");
+  const list = r.demos || [];
+  if (!list.length) { section.hidden = true; return; }
+  section.hidden = false;
+  document.getElementById("gw-url").textContent = r.gateway_url;
+  const host = document.getElementById("demo-buttons");
+  if (host.dataset.built) return; // the config does not change while we run
+  host.dataset.built = "1";
+  for (const d of list) {
+    const b = document.createElement("button");
+    b.className = "quiet";
+    b.textContent = d.label;
+    b.onclick = () => sendDemo(d, b);
+    host.append(b, document.createTextNode(" "));
+  }
+}
+
+function breakerPill(st) {
+  const s = st.breaker || "";
+  if (!s) return `<span class="pill none">no breaker</span>`;
+  const left = s === "open" ? ` ${st.cooldown_seconds}s` : "";
+  return `<span class="pill ${s}">${s.replace("_", "-")}${left}</span>`;
+}
+
+function routeRow(r) {
+  const c = r.counts, st = r.state;
+  const stages = (r.stages || []).map(s => `<span class="tag">${esc(s)}</span>`).join("") || `<span class="muted">proxy only</span>`;
+  const targets = (r.target_counts || []).map(t =>
+    `<li>${esc(t.host)} · ${t.requests} req</li>`).join("");
+  return `<tr>
+    <td class="route"><code>${esc(r.path)}</code><br><span class="muted">${esc((r.methods || []).join(" "))}${r.strip_prefix ? " · strip_prefix" : ""}</span>
+      <ul class="targets">${targets}</ul></td>
+    <td>${stages}<br>
+      <span class="muted">timeout ${esc(r.timeout)}${r.rate_limit ? ` · limit ${esc(r.rate_limit)}` : ""}${r.breaker_config ? ` · breaker ${esc(r.breaker_config)}` : ""}</span></td>
+    <td class="live">${breakerPill(st)}<br><span class="muted">${st.in_flight}/${st.in_flight_limit} in flight</span></td>
+    ${num(c.requests)}${num(c.s2xx, "s2xx")}${num(c.s3xx)}${num(c.s4xx, "s4xx")}${num(c.rate_limited, "s4xx")}${num(c.s5xx, "s5xx")}${num(c.breaker_open, "s5xx")}${num(c.retried, "s4xx")}${num(c.aborted)}
+    <td class="n">${c.requests ? `${c.avg_ms} / ${c.max_ms}` : "–"}</td>
+  </tr>`;
+}
+
+function render(r) {
+  document.getElementById("conn").textContent = "live";
+  document.getElementById("dot").className = "dot live";
+  document.getElementById("config").textContent = r.config_path || "–";
+  document.getElementById("gateway").textContent = r.gateway_url || "–";
+  document.getElementById("uptime").textContent = r.uptime_seconds;
+  document.getElementById("total").textContent = r.total_requests;
+  renderDemos(r);
+
+  const u = r.unrouted || {};
+  const unrouted = u.requests
+    ? `<tr><td colspan="3"><span class="muted">no route matched (404, 400) and /health</span></td>
+       ${num(u.requests)}${num(u.s2xx, "s2xx")}${num(u.s3xx)}${num(u.s4xx, "s4xx")}${num(0)}${num(u.s5xx, "s5xx")}${num(0)}${num(0)}${num(u.aborted)}
+       <td class="n">${u.avg_ms} / ${u.max_ms}</td></tr>`
+    : "";
+  document.getElementById("routes").innerHTML =
+    `<tr><th>Route</th><th>Pipeline (built from its config)</th><th>Live</th>
+      <th class="n">req</th><th class="n">2xx</th><th class="n">3xx</th><th class="n">4xx</th><th class="n">429</th>
+      <th class="n">5xx</th><th class="n">503 brk</th><th class="n">retried</th><th class="n">aborted</th><th class="n">avg/max ms</th></tr>` +
+    (r.routes || []).map(routeRow).join("") + unrouted;
+
+  const cls = s => s >= 500 ? "s5xx" : s >= 400 ? "s4xx" : s ? "s2xx" : "zero";
+  document.getElementById("log").innerHTML =
+    `<tr><th>Time</th><th>Method</th><th>Path</th><th>Route</th><th class="n">Status</th><th>Outcome</th><th>Upstream</th><th class="n">Try</th><th class="n">ms</th><th>Client</th></tr>` +
+    (r.recent || []).filter(q => q.time && !q.time.startsWith("0001")).map(q => `<tr>
+      <td><code>${esc(new Date(q.time).toLocaleTimeString())}</code></td>
+      <td><code>${esc(q.method)}</code></td>
+      <td><code>${esc(q.path)}</code></td>
+      <td><code>${esc(q.route)}</code></td>
+      <td class="n ${cls(q.status)}">${q.status || "–"}</td>
+      <td>${esc(q.outcome)}</td>
+      <td><code>${esc(q.upstream)}</code></td>
+      <td class="n ${q.attempts > 1 ? "s4xx" : ""}">${q.attempts || "–"}</td>
+      <td class="n">${q.ms}</td>
+      <td><code>${esc(q.client_ip)}</code></td></tr>`).join("");
+}
+
+async function refresh() {
+  try {
+    const resp = await fetch("api/status");
+    render(await resp.json());
+    setTimeout(refresh, 1000);
+  } catch {
+    document.getElementById("conn").textContent = "gateway not reachable";
+    document.getElementById("dot").className = "dot";
+    setTimeout(refresh, 2000);
+  }
+}
+refresh();
+</script>
+</body>
+</html>

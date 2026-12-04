@@ -23,6 +23,11 @@ func Error(w http.ResponseWriter, status int, code, message string) {
 	JSON(w, status, map[string]string{"error": code, "message": message})
 }
 
+// Outcome reports why the gateway answered this way without writing anything,
+// for the one response that cannot use Error because the config documents its
+// exact body: the circuit breaker's 503.
+func Outcome(w http.ResponseWriter, code string) { setOutcome(w, code) }
+
 // setOutcome finds the access-log recorder, which may be wrapped by other
 // ResponseWriters, and tells it why the gateway answered this way.
 func setOutcome(w http.ResponseWriter, code string) {

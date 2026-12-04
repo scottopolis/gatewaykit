@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/scottopolis/gatewaykit/internal/config"
+	"github.com/scottopolis/gatewaykit/internal/respond"
 )
 
 type breakerState int
@@ -43,17 +44,44 @@ func (b *breaker) admit(w http.ResponseWriter) (uint64, bool) {
 		b.mu.Unlock()
 		return epoch, true
 	}
-	remaining := max(b.until.Sub(now), 0)
+	seconds := secondsLeft(b.until.Sub(now))
 	b.mu.Unlock()
-	seconds := int64(remaining / time.Second)
-	if remaining%time.Second != 0 {
-		seconds++
-	}
-	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	respond.Outcome(w, "service_unavailable") // for the access log and the admin page
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(503)
 	fmt.Fprintf(w, `{"error": "service_unavailable", "retry_after": %d}`, seconds)
 	return 0, false
+}
+
+// report describes the breaker for the admin page. A cooldown that has run out
+// reads as half-open: the breaker is still marked open, but the next request
+// will be let through as the trial.
+func (b *breaker) report() (string, int) {
+	if b == nil {
+		return "", 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch {
+	case b.state == closed:
+		return "closed", 0
+	case b.state == open && b.now().Before(b.until):
+		return "open", secondsLeft(b.until.Sub(b.now()))
+	}
+	return "half_open", 0
+}
+
+// secondsLeft rounds a remaining duration up, so Retry-After never says 0.
+func secondsLeft(remaining time.Duration) int {
+	if remaining <= 0 {
+		return 0
+	}
+	seconds := int(remaining / time.Second)
+	if remaining%time.Second != 0 {
+		seconds++
+	}
+	return seconds
 }
 
 // An abandoned trial (client cancellation or bad input) has no upstream

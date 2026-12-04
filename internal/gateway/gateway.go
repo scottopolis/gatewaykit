@@ -18,6 +18,7 @@ import (
 
 	"github.com/scottopolis/gatewaykit/internal/auth"
 	"github.com/scottopolis/gatewaykit/internal/config"
+	"github.com/scottopolis/gatewaykit/internal/metrics"
 	"github.com/scottopolis/gatewaykit/internal/proxy"
 	"github.com/scottopolis/gatewaykit/internal/ratelimit"
 	"github.com/scottopolis/gatewaykit/internal/respond"
@@ -28,6 +29,9 @@ import (
 type Options struct {
 	Logger *slog.Logger
 	Now    func() time.Time // the clock; tests advance it instead of sleeping
+	// Metrics collects what the admin page shows. Nil means the gateway
+	// records nothing beyond the access log.
+	Metrics *metrics.Metrics
 }
 
 // Gateway is the root handler.
@@ -36,6 +40,7 @@ type Gateway struct {
 	started time.Time
 	now     func() time.Time
 	log     *slog.Logger
+	metrics *metrics.Metrics // nil when not collecting
 }
 
 type route struct {
@@ -60,7 +65,7 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	g := &Gateway{started: opts.Now(), now: opts.Now, log: opts.Logger}
+	g := &Gateway{started: opts.Now(), now: opts.Now, log: opts.Logger, metrics: opts.Metrics}
 	transport := proxy.NewTransport()
 
 	for _, rc := range cfg.Routes {
@@ -80,12 +85,26 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 			g.log.Warn("feature configured but not implemented", "route", rc.Path, "feature", feature)
 		}
 
-		h, err := buildPipeline(rc, proxy.New(rc, transport, g.log, g.now), opts.Now)
+		pr := proxy.New(rc, transport, g.log, g.now)
+		h, stages, err := buildPipeline(rc, pr, opts.Now)
 		if err != nil {
 			return nil, fmt.Errorf("route %s: %w", rc.Path, err)
 		}
 		r.handler = h
 		g.routes = append(g.routes, r)
+		if g.metrics != nil {
+			// The page reports the stages that were built, not a second list
+			// that could drift from them, and reads pr for live state.
+			g.metrics.AddRoute(describe(rc, stages), func() metrics.RouteState {
+				s := pr.State()
+				return metrics.RouteState{
+					Breaker:         s.Breaker,
+					CooldownSeconds: s.CooldownSeconds,
+					InFlight:        s.InFlight,
+					InFlightLimit:   s.InFlightLimit,
+				}
+			})
+		}
 	}
 	warnSharedUpstreams(cfg, g.log)
 	for i, rt := range g.routes {
@@ -102,6 +121,39 @@ func New(cfg *config.Config, opts Options) (*Gateway, error) {
 	// Longest prefix wins, so /api/users/admin beats /api/users beats /.
 	sort.SliceStable(g.routes, func(i, j int) bool { return len(g.routes[i].path) > len(g.routes[j].path) })
 	return g, nil
+}
+
+// describe summarizes one route for the admin page: what the config says and
+// which stages were built for it. It copies no secret: an auth block shows up
+// as the "auth" stage, never as its header name or keys.
+func describe(rc config.Route, stages []string) metrics.RouteInfo {
+	info := metrics.RouteInfo{
+		Path:        rc.Path,
+		Methods:     rc.Methods,
+		StripPrefix: rc.StripPrefix,
+		Stages:      stages,
+		Balance:     rc.Upstream.Balance,
+		Timeout:     rc.Upstream.Timeout.Duration.String(),
+	}
+	for _, t := range rc.Upstream.Targets {
+		info.Targets = append(info.Targets, t.Parsed.Host)
+	}
+	if a := rc.Auth; a != nil {
+		info.AuthHeader = http.CanonicalHeaderKey(a.Header)
+	}
+	if rl := rc.RateLimit; rl != nil {
+		info.RateLimit = fmt.Sprintf("%d per %s (%s, per %s)", rl.Requests, rl.Window.Duration, rl.Strategy, rl.Per)
+		info.RateLimitRequests = rl.Requests
+	}
+	if cb := rc.CircuitBreaker; cb != nil {
+		info.Breaker = fmt.Sprintf("%d failures per %s, cooldown %s", cb.Threshold, cb.Window.Duration, cb.Cooldown.Duration)
+		info.BreakerThreshold = cb.Threshold
+	}
+	if rt := rc.Retry; rt != nil {
+		info.Retry = fmt.Sprintf("%d attempts, %s backoff from %s", rt.Attempts, rt.Backoff, rt.InitialDelay.Duration)
+		info.RetryAttempts = rt.Attempts
+	}
+	return info
 }
 
 // securityFeatures must never be skipped: a route that configures one is
@@ -150,33 +202,39 @@ func warnSharedUpstreams(cfg *config.Config, log *slog.Logger) {
 }
 
 // buildPipeline wraps the proxy in the stages this route configures. Stages
-// listed first run first on the request (and last on the response).
-func buildPipeline(rc config.Route, terminal http.Handler, now func() time.Time) (http.Handler, error) {
+// listed first run first on the request (and last on the response). It also
+// returns their names, in order, for the admin page.
+func buildPipeline(rc config.Route, terminal http.Handler, now func() time.Time) (http.Handler, []string, error) {
 	var stages []Middleware
+	var names []string
+	add := func(name string, m Middleware) {
+		stages = append(stages, m)
+		names = append(names, name)
+	}
 	// Auth runs first, so unauthenticated requests are rejected before they
 	// cost anything, including a real client's rate-limit quota.
 	if rc.Auth != nil {
-		stages = append(stages, auth.APIKey(*rc.Auth))
+		add("auth", auth.APIKey(*rc.Auth))
 	}
 	// Each route has its own limiter (and the global default is copied into
 	// each route by the config package), so routes never share a quota.
 	if rc.RateLimit != nil {
-		stages = append(stages, ratelimit.New(*rc.RateLimit, now).Middleware)
+		add("rate_limit", ratelimit.New(*rc.RateLimit, now).Middleware)
 	}
 	// Transforms run on requests that passed auth and rate limiting. The
 	// response transform also covers the gateway's own 502/504 responses.
 	if t := rc.RequestTransform; t != nil && t.Headers != nil {
-		stages = append(stages, transform.RequestHeaders(*t.Headers, rc.Path, now))
+		add("request_transform", transform.RequestHeaders(*t.Headers, rc.Path, now))
 	}
 	if t := rc.ResponseTransform; t != nil && t.Headers != nil {
-		stages = append(stages, transform.ResponseHeaders(*t.Headers, rc.Path, now))
+		add("response_transform", transform.ResponseHeaders(*t.Headers, rc.Path, now))
 	}
 
 	h := terminal
 	for i := len(stages) - 1; i >= 0; i-- {
 		h = stages[i](h)
 	}
-	return h, nil
+	return h, names, nil
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
