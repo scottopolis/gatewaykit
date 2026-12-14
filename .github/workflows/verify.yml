@@ -18,3 +18,7 @@ jobs:
         run: scripts/verify-spec.sh
       - name: Tests
         run: go test -race -count=1 ./...
+      - name: Simulation (10,000 seeds each)
+        run: make sim
+      - name: Simulation catches planted bugs
+        run: scripts/sim-selfcheck.sh

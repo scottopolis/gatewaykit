@@ -1,4 +1,4 @@
-.PHONY: test fuzz build run mock dashboard verify
+.PHONY: test fuzz build run mock dashboard verify sim sim-selfcheck
 
 # The whole suite, with the race detector, in one command.
 test:
@@ -24,3 +24,12 @@ dashboard: build
 # Formal checks: spec lock, then every TLA+ model in spec/EXPECTATIONS.
 verify:
 	scripts/verify-spec.sh
+
+# Deterministic simulation: 10,000 seeded runs each. Replay one: make sim SEED=1234
+SEED ?= -1
+sim:
+	go test -count=1 ./internal/proxy ./internal/ratelimit -run TestSim -sim.seeds=10000 -sim.seed=$(SEED)
+
+# Plants known bugs and requires the simulation to catch every one.
+sim-selfcheck:
+	scripts/sim-selfcheck.sh

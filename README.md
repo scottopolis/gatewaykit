@@ -178,3 +178,14 @@ shows that Go's own transport can still resend one (a known gap).
   nothing, or a model that was quietly made trivial, fails too.
 - GitHub Actions runs the checks and the tests on every push, so the agent
   that wrote the code never reports its own result.
+
+## Simulation
+
+`make sim` runs 10,000 seeded simulations each of the retry loop, circuit
+breaker, and rate limiter. A seed decides every upstream failure, clock jump,
+and which client requests overlap, all on one goroutine, so a failing seed
+replays exactly: `make sim SEED=1234`. After every step it checks that a POST
+is never saved twice, the breaker never calls a closed-off upstream or lets two
+trial requests through, no in-flight slot leaks, and the rate limiter matches
+a simple reference model. `make sim-selfcheck` plants six known bugs and
+requires the simulation to catch each one.
