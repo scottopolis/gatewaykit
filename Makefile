@@ -1,4 +1,4 @@
-.PHONY: test fuzz build run mock dashboard
+.PHONY: test fuzz build run mock dashboard verify
 
 # The whole suite, with the race detector, in one command.
 test:
@@ -20,3 +20,7 @@ mock: build
 
 dashboard: build
 	./bin/dashboard
+
+# Formal checks: spec lock, then every TLA+ model in spec/EXPECTATIONS.
+verify:
+	scripts/verify-spec.sh

@@ -161,3 +161,20 @@ internal/admin      the live admin page (-admin)
 internal/respond    the JSON error format
 internal/testutil   scriptable fake upstream for tests
 ```
+
+## Formal checks
+
+`make verify` (needs Java 21) checks the TLA+ models in `spec/`. The first one
+proves the retry policy never makes the upstream perform a POST twice, and
+shows that Go's own transport can still resend one (a known gap).
+
+- `spec/` is written by a separate agent from the requirements, without reading
+  the code, and is locked by `spec/LOCK`. Changing a spec without updating the
+  lock fails the check, and CI rejects any commit that changes `spec/` and
+  other files together.
+- Each model must behave as `spec/EXPECTATIONS` says: the safe model must pass
+  and explore enough states; a deliberately broken policy and two
+  "this state is reachable" checks must fail. So a checker that catches
+  nothing, or a model that was quietly made trivial, fails too.
+- GitHub Actions runs the checks and the tests on every push, so the agent
+  that wrote the code never reports its own result.
