@@ -1,0 +1,7 @@
+# <cfg> <pass|fail> <invariant-that-must-be-violated or -> <min distinct states for pass, else 0>
+# Safe.cfg min_states is ~80% of the 514 distinct states TLC reported.
+Safe.cfg          pass  -                 411
+BrokenPolicy.cfg  fail  AtMostOneCommit   0
+GoTransport.cfg   fail  AtMostOneCommit   0
+ReachRetry.cfg    fail  NoGatewayRetry    0
+ReachDrop.cfg     fail  NoCommitThenDrop  0
